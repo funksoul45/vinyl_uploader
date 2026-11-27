@@ -67,7 +67,6 @@
   </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-<script async src="https://docs.opencv.org/4.10.0/opencv.js" id="cvjs"></script>
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video');
@@ -76,13 +75,34 @@ const store = { get(k){ try{return localStorage.getItem(k)||''}catch(e){return '
                 set(k,v){ try{localStorage.setItem(k,v)}catch(e){} } };
 
 /* ---------- OpenCV の読み込み待ち ---------- */
-$('cvjs').addEventListener('load', async () => {
-  try {
-    if (window.cv instanceof Promise) window.cv = await window.cv;
-    if (cv.Mat) { state.cvReady = true; return; }
-    cv.onRuntimeInitialized = () => { state.cvReady = true; };
-  } catch (e) { console.error(e); }
-});
+const CV_URLS = [
+  'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
+  'https://docs.opencv.org/4.10.0/opencv.js'
+];
+function loadCV(i = 0) {
+  if (i >= CV_URLS.length) { log('補正エンジンを読み込めませんでした（通信を確認してください）', 'ng'); return; }
+  const sc = document.createElement('script');
+  sc.src = CV_URLS[i];
+  sc.onerror = () => { sc.remove(); loadCV(i + 1); };
+  sc.onload = () => {
+    const t0 = Date.now();
+    const poll = () => {
+      let c = window.cv;
+      if (c && c.Mat) { state.cvReady = true; log('補正エンジン準備OK', 'ok'); return; }
+      if (c && typeof c.then === 'function' && !poll.hooked) {
+        poll.hooked = true;
+        try { c.then(m => { if (m && m.Mat) window.cv = m; }); } catch (e) {}
+      }
+      if (c && !c.Mat && !poll.rt) { poll.rt = true; try { c.onRuntimeInitialized = () => { if (window.cv && window.cv.Mat) state.cvReady = true; }; } catch (e) {} }
+      if (Date.now() - t0 > 90000) { log('補正エンジンの初期化に時間がかかっています', 'ng'); return; }
+      setTimeout(poll, 400);
+    };
+    poll();
+  };
+  document.head.appendChild(sc);
+}
+log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
+loadCV();
 
 /* ---------- カメラ ---------- */
 async function startCamera() {
@@ -135,9 +155,28 @@ function orderPts(p) { // p: [{x,y}*4] -> 左上,右上,右下,左下
   return [ p[s.indexOf(Math.min(...s))], p[d.indexOf(Math.max(...d))],
            p[s.indexOf(Math.max(...s))], p[d.indexOf(Math.min(...d))] ];
 }
+/* 四角形がジャケットらしいか（画面の端に張り付いていない／角がほぼ直角／極端に細長くない） */
+function looksLikeJacket(q, W, H) {
+  const m = Math.min(W, H) * 0.02;
+  const onEdge = q.filter(p => p.x < m || p.y < m || p.x > W - m || p.y > H - m).length;
+  if (onEdge >= 2) return false;
+  const [tl, tr, br, bl] = orderPts(q);
+  const P = [tl, tr, br, bl];
+  for (let i = 0; i < 4; i++) {
+    const a = P[(i + 3) % 4], b = P[i], c = P[(i + 1) % 4];
+    const v1 = { x:a.x - b.x, y:a.y - b.y }, v2 = { x:c.x - b.x, y:c.y - b.y };
+    const cos = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y) + 1e-9);
+    const ang = Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+    if (ang < 65 || ang > 115) return false;
+  }
+  const w = (Math.hypot(tl.x - tr.x, tl.y - tr.y) + Math.hypot(bl.x - br.x, bl.y - br.y)) / 2;
+  const h = (Math.hypot(tl.x - bl.x, tl.y - bl.y) + Math.hypot(tr.x - br.x, tr.y - br.y)) / 2;
+  const r = w / (h + 1e-9);
+  return r > 0.25 && r < 4;
+}
 /* ジャケットの四隅を探す（複数の方法を試し、最も大きい四角形を採用） */
 function findQuad(small) {
-  const total = small.rows * small.cols, areaMin = total * 0.12, areaMax = total * 0.97;
+  const total = small.rows * small.cols, areaMin = total * 0.08, areaMax = total * 0.9;
   const del = [];
   const keep = (x) => { del.push(x); return x; };
   try {
@@ -180,7 +219,7 @@ function findQuad(small) {
             if (ra > 0 && cv.contourArea(hull) / ra > 0.85) quad = cv.RotatedRect.points(rr).map(v => ({ x:v.x, y:v.y }));
           }
           hull.delete();
-          if (quad) { best = quad; bestA = a; }
+          if (quad && looksLikeJacket(quad, small.cols, small.rows)) { best = quad; bestA = a; }
         }
         c.delete();
       }
