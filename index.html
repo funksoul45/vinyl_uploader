@@ -19,9 +19,9 @@
   video { width:100%; height:100%; object-fit:cover; }
   #hint { position:absolute; left:0; right:0; bottom:12px; text-align:center; font-size:14px;
     color:var(--acc); text-shadow:0 1px 3px #000; }
-  #controls { display:flex; align-items:center; justify-content:space-around; padding:14px 12px;
+  #controls { display:flex; align-items:center; justify-content:space-around; gap:4px; padding:14px 12px;
     padding-bottom:calc(14px + env(safe-area-inset-bottom,0px)); }
-  button { font:inherit; color:var(--fg); background:#23272b; border:0; border-radius:12px; padding:12px 16px; }
+  button { font:inherit; color:var(--fg); background:#23272b; border:0; border-radius:12px; padding:11px 10px; font-size:14px; }
   button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
   button.on { background:var(--acc); color:#111; }
   #shutter { width:72px; height:72px; border-radius:50%; background:var(--fg); border:5px solid #555; padding:0; }
@@ -49,7 +49,9 @@
   <div id="controls">
     <button id="btnScan">バーコード</button>
     <button id="shutter" aria-label="撮影"></button>
+    <button id="btnPhoto">高画質</button>
     <button id="btnFix" class="on">補正 ON</button>
+    <input type="file" id="fileIn" accept="image/*" multiple hidden>
     <button id="btnSet">設定</button>
     <button id="btnSend" style="display:none">共有 0</button>
   </div>
@@ -160,7 +162,7 @@ function polyArea(P) { let a = 0; for (let i = 0; i < P.length; i++) { const j =
 function looksLikeJacket(q, W, H) {
   const m = Math.min(W, H) * 0.02;
   const onEdge = q.filter(p => p.x < m || p.y < m || p.x > W - m || p.y > H - m).length;
-  if (onEdge >= 2) return false;
+  if (onEdge >= 1) return false;
   const [tl, tr, br, bl] = orderPts(q);
   const P = [tl, tr, br, bl];
   for (let i = 0; i < 4; i++) {
@@ -243,11 +245,11 @@ function findQuad(small) {
             const rr = cv.minAreaRect(hull), ra = rr.size.width * rr.size.height;
             if (ra > 0 && cv.contourArea(hull) / ra > 0.85) quad = cv.RotatedRect.points(rr).map(v => ({ x:v.x, y:v.y }));
           }
-          hull.delete();
           if (quad && looksLikeJacket(quad, small.cols, small.rows)) {
-            const qa = polyArea(orderPts(quad));
-            if (qa > bestA) { best = quad; bestA = qa; }
+            const qa = polyArea(orderPts(quad)), fit = qa / (cv.contourArea(hull) + 1e-9);
+            if (fit > 0.9 && fit < 1.1 && qa > bestA) { best = quad; bestA = qa; }
           }
+          hull.delete();
         }
         c.delete();
       }
@@ -275,7 +277,7 @@ function deskew(srcCanvas) {
     const [tl, tr, br, bl] = orderPts(pts);
     const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
     let w = Math.round((dist(tl, tr) + dist(bl, br)) / 2), hh = Math.round((dist(tl, bl) + dist(tr, br)) / 2);
-    const k = Math.min(1, 1600 / Math.max(w, hh)); w = Math.round(w * k); hh = Math.round(hh * k);
+    const k = Math.min(1, 3200 / Math.max(w, hh)); w = Math.round(w * k); hh = Math.round(hh * k);
     const src4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
     const dst4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, hh, 0, hh]));
     const T = M(cv.getPerspectiveTransform(src4, dst4));
@@ -306,18 +308,18 @@ async function postFile(url, token, name, blob) {
   if (!j.ok) throw new Error(j.error || 'upload failed');
 }
 
-$('shutter').onclick = async () => {
-  if (!video.videoWidth) return;
+function cfg() {
   const url = store.get('url'), token = store.get('token');
-  if (!url || !token) { $('dlg').showModal(); return; }
-  const c = document.createElement('canvas');
-  c.width = video.videoWidth; c.height = video.videoHeight;
-  c.getContext('2d').drawImage(video, 0, 0);
+  if (!url || !token) { $('dlg').showModal(); return null; }
+  return { url, token };
+}
+
+/* 1枚分の処理：補正 → リネーム → アップロード（失敗したら共有ボタンに残す） */
+async function handleCanvas(c, { url, token }) {
   state.seq++;
   const name = `${state.code || 'nobarcode'}_${pad(state.seq)}.jpg`;
   render();
-  navigator.vibrate && navigator.vibrate(30);
-  state.busy++; // 次の撮影をブロックしないよう、処理は裏で進める
+  state.busy++;
   let blob = null;
   try {
     const r = state.fix ? deskew(c) : { canvas:c, fixed:false };
@@ -331,10 +333,39 @@ $('shutter').onclick = async () => {
     }
   } catch (e) {
     log(`${name} 失敗: ${e.message}`, 'ng');
-    // 失敗した写真は失わないよう、共有ボタンから手動で送れるように残す
     if (blob) { state.files.push(new File([blob], name, { type:'image/jpeg' })); updateSend(); }
   }
   state.busy--;
+}
+
+/* プレビュー映像からの撮影（手早く撮る用。画素数は映像と同じ） */
+$('shutter').onclick = async () => {
+  if (!video.videoWidth) return;
+  const conf = cfg(); if (!conf) return;
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  c.getContext('2d').drawImage(video, 0, 0);
+  navigator.vibrate && navigator.vibrate(30);
+  handleCanvas(c, conf);
+};
+
+/* 高画質：iPhone標準カメラで撮る（または写真から選ぶ）→ そのまま補正・保存 */
+$('btnPhoto').onclick = () => { if (cfg()) $('fileIn').click(); };
+$('fileIn').onchange = async () => {
+  const files = [...$('fileIn').files]; $('fileIn').value = '';
+  const conf = cfg(); if (!conf) return;
+  for (const f of files) {
+    try {
+      const url = URL.createObjectURL(f);
+      const img = new Image(); img.src = url; await img.decode(); // 向き(EXIF)はブラウザが反映する
+      const long = Math.max(img.naturalWidth, img.naturalHeight), k = Math.min(1, 4096 / long);
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      await handleCanvas(c, conf);
+    } catch (e) { log('写真を読み込めませんでした: ' + e.message, 'ng'); }
+  }
 };
 
 /* ---------- 設定・表示 ---------- */
