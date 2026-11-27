@@ -18,17 +18,19 @@
   #stage { position:relative; flex:1; min-height:0; background:#000; }
   video { width:100%; height:100%; object-fit:cover; }
   #hint { position:absolute; left:0; right:0; bottom:12px; text-align:center; font-size:14px;
-    color:var(--acc); text-shadow:0 1px 3px #000; }
-  #controls { display:flex; align-items:center; justify-content:space-around; gap:4px; padding:14px 12px;
+    color:var(--acc); text-shadow:0 1px 3px #000; padding:0 12px; }
+  #opts { display:flex; gap:6px; padding:8px 12px; overflow-x:auto; }
+  #opts button { white-space:nowrap; font-size:13px; padding:8px 11px; border-radius:16px; }
+  #controls { display:flex; align-items:center; justify-content:space-around; gap:4px; padding:8px 12px 14px;
     padding-bottom:calc(14px + env(safe-area-inset-bottom,0px)); }
-  button { font:inherit; color:var(--fg); background:#23272b; border:0; border-radius:12px; padding:11px 10px; font-size:14px; }
+  button { font:inherit; color:var(--fg); background:#23272b; border:0; border-radius:12px; padding:11px 12px; font-size:14px; }
   button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
   button.on { background:var(--acc); color:#111; }
-  #shutter { width:72px; height:72px; border-radius:50%; background:var(--fg); border:5px solid #555; padding:0; }
+  #shutter { width:76px; height:76px; border-radius:50%; background:var(--fg); border:5px solid #555; padding:0; }
   #shutter:active { transform:scale(.94); }
-  #log { max-height:84px; overflow:auto; padding:0 16px 6px; font-size:12px; color:var(--dim); }
-  #log .ok { color:var(--ok); } #log .ng { color:var(--ng); }
-  #preview { position:absolute; right:10px; top:10px; width:84px; border:2px solid var(--fg); display:none; }
+  #log { max-height:84px; overflow:auto; padding:0 16px 4px; font-size:12px; color:var(--dim); }
+  #log .ok { color:var(--ok); } #log .ng { color:var(--ng); } #log .warn { color:var(--acc); }
+  #preview { position:absolute; right:10px; top:10px; width:84px; border:2px solid var(--fg); display:none; background:#fff; }
   dialog { background:#1b1e21; color:var(--fg); border:0; border-radius:14px; width:min(92vw,420px); }
   dialog label { display:block; font-size:13px; color:var(--dim); margin:12px 0 4px; }
   dialog input[type=text],dialog input[type=password] { width:100%; padding:10px; border-radius:8px; border:1px solid #444;
@@ -43,18 +45,24 @@
   <div id="stage">
     <video id="video" playsinline muted autoplay></video>
     <img id="preview" alt="">
-    <div id="hint"></div>
+    <div id="hint">バーコードを読み取ってから、シャッターで高画質撮影</div>
   </div>
   <div id="log"></div>
+  <div id="opts">
+    <button id="optShape">形状 自動</button>
+    <button id="optRatio">画角 元</button>
+    <button id="optEnh" class="on">明るさ 自動</button>
+    <button id="optRaw">原本 保存しない</button>
+  </div>
   <div id="controls">
     <button id="btnScan">バーコード</button>
     <button id="shutter" aria-label="撮影"></button>
-    <button id="btnPhoto">高画質</button>
-    <button id="btnFix" class="on">補正 ON</button>
-    <input type="file" id="fileIn" accept="image/*" multiple hidden>
+    <button id="btnLib">写真から</button>
     <button id="btnSet">設定</button>
     <button id="btnSend" style="display:none">共有 0</button>
   </div>
+  <input type="file" id="fileCam" accept="image/*" capture="environment" hidden>
+  <input type="file" id="fileLib" accept="image/*" multiple hidden>
 
   <dialog id="dlg">
     <form method="dialog" id="setForm">
@@ -72,11 +80,16 @@
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video');
-const state = { code:null, seq:0, scanning:false, fix:true, cvReady:false, busy:0, files:[], keepRaw:false };
+const state = { code:null, seq:0, scanning:false, cvReady:false, busy:0, files:[],
+  shape:'auto', ratio:'orig', enhance:true, keepRaw:false };
 const store = { get(k){ try{return localStorage.getItem(k)||''}catch(e){return ''} },
                 set(k,v){ try{localStorage.setItem(k,v)}catch(e){} } };
+function log(msg, cls) {
+  const d = document.createElement('div'); d.className = cls || ''; d.textContent = msg;
+  $('log').prepend(d);
+}
 
-/* ---------- OpenCV の読み込み待ち ---------- */
+/* ---------- OpenCV の読み込み（jsDelivr → 予備: opencv.org） ---------- */
 const CV_URLS = [
   'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
   'https://docs.opencv.org/4.10.0/opencv.js'
@@ -106,14 +119,21 @@ function loadCV(i = 0) {
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
-/* ---------- カメラ ---------- */
+/* ---------- ライブ映像（バーコード読み取り専用） ---------- */
 async function startCamera() {
   try {
     const s = await navigator.mediaDevices.getUserMedia({
-      video:{ facingMode:{ideal:'environment'}, width:{ideal:2560}, height:{ideal:1920} }, audio:false });
+      video:{ facingMode:{ideal:'environment'}, width:{ideal:1920}, height:{ideal:1080} }, audio:false });
     video.srcObject = s;
-  } catch (e) { log('カメラを開始できません。HTTPSで開き、カメラを許可してください', 'ng'); }
+  } catch (e) { log('ライブ映像を開始できません。HTTPSで開き、カメラを許可してください', 'ng'); }
 }
+// 標準カメラから戻ったとき、止まっていたらライブ映像を再開する
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  const s = video.srcObject;
+  if (!s || s.getVideoTracks().every(t => t.readyState === 'ended')) startCamera();
+  else video.play().catch(() => {});
+});
 
 /* ---------- バーコード ---------- */
 const reader = new ZXing.MultiFormatReader();
@@ -138,7 +158,7 @@ function scanLoop() {
   const t = video.videoWidth ? decodeFrame() : null;
   if (t) {
     state.code = t.replace(/[^\w-]/g, ''); state.seq = 0; state.scanning = false;
-    $('btnScan').classList.remove('on'); $('hint').textContent = '';
+    $('btnScan').classList.remove('on'); $('hint').textContent = 'シャッターで高画質撮影（標準カメラが開きます）';
     navigator.vibrate && navigator.vibrate(60);
     render(); return;
   }
@@ -151,20 +171,21 @@ $('btnScan').onclick = () => {
   if (state.scanning) scanLoop();
 };
 
-/* ---------- ジャケットの切り抜き＋角度補正 ---------- */
+/*@CORE-START*/
+/* ---------- 画像処理（OpenCV） ---------- */
 function orderPts(p) { // p: [{x,y}*4] -> 左上,右上,右下,左下
   const s = p.map(q => q.x + q.y), d = p.map(q => q.x - q.y);
   return [ p[s.indexOf(Math.min(...s))], p[d.indexOf(Math.max(...d))],
            p[s.indexOf(Math.max(...s))], p[d.indexOf(Math.min(...d))] ];
 }
 function polyArea(P) { let a = 0; for (let i = 0; i < P.length; i++) { const j = (i + 1) % P.length; a += P[i].x * P[j].y - P[j].x * P[i].y; } return Math.abs(a) / 2; }
-/* 四角形がジャケットらしいか（画面の端に張り付いていない／角がほぼ直角／極端に細長くない） */
+
+/* 四角形がジャケットらしいか（画面の端に接していない／角がほぼ直角／極端に細長くない） */
 function looksLikeJacket(q, W, H) {
   const m = Math.min(W, H) * 0.02;
   const onEdge = q.filter(p => p.x < m || p.y < m || p.x > W - m || p.y > H - m).length;
   if (onEdge >= 1) return false;
-  const [tl, tr, br, bl] = orderPts(q);
-  const P = [tl, tr, br, bl];
+  const P = orderPts(q), [tl, tr, br, bl] = P;
   for (let i = 0; i < 4; i++) {
     const a = P[(i + 3) % 4], b = P[i], c = P[(i + 1) % 4];
     const v1 = { x:a.x - b.x, y:a.y - b.y }, v2 = { x:c.x - b.x, y:c.y - b.y };
@@ -177,51 +198,55 @@ function looksLikeJacket(q, W, H) {
   const r = w / (h + 1e-9);
   return r > 0.25 && r < 4;
 }
-/* ジャケットの四隅を探す（複数の方法を試し、最も大きい四角形を採用） */
+
+/* 物体と背景を分ける2値画像を複数作る（エッジ2種／大津2値／背景色との距離） */
+function makeBins(small, keep) {
+  const bins = [];
+  const g = keep(new cv.Mat());
+  cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY);
+  cv.GaussianBlur(g, g, new cv.Size(5, 5), 0);
+  const k = keep(cv.Mat.ones(5, 5, cv.CV_8U));
+  for (const [lo, hi] of [[30, 90], [60, 160]]) {
+    const e = keep(new cv.Mat());
+    cv.Canny(g, e, lo, hi);
+    cv.morphologyEx(e, e, cv.MORPH_CLOSE, k);
+    bins.push(e);
+  }
+  const o = keep(new cv.Mat()), oi = keep(new cv.Mat());
+  cv.threshold(g, o, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+  cv.bitwise_not(o, oi);
+  bins.push(o, oi);
+  try { // 画像の周辺の色からの距離で分ける（模様・影・低コントラストに強い）
+    const rgb = keep(new cv.Mat()), lab = keep(new cv.Mat());
+    cv.cvtColor(small, rgb, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(rgb, lab, cv.COLOR_RGB2Lab);
+    const W = lab.cols, H = lab.rows, d = lab.data, bw = Math.max(3, Math.round(Math.min(W, H) * 0.04));
+    const samp = [[], [], []];
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      if (x < bw || y < bw || x >= W - bw || y >= H - bw) { const i = (y * W + x) * 3; samp[0].push(d[i]); samp[1].push(d[i+1]); samp[2].push(d[i+2]); }
+    }
+    const med = samp.map(a => { a.sort((u, v) => u - v); return a[a.length >> 1]; });
+    const dist = keep(new cv.Mat(H, W, cv.CV_8UC1)), dd = dist.data;
+    for (let i = 0, n = W * H; i < n; i++) {
+      const dl = d[i*3] - med[0], da = d[i*3+1] - med[1], db = d[i*3+2] - med[2];
+      dd[i] = Math.min(255, Math.sqrt(dl * dl + da * da + db * db) * 4);
+    }
+    cv.GaussianBlur(dist, dist, new cv.Size(7, 7), 0);
+    const bd = keep(new cv.Mat());
+    cv.threshold(dist, bd, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+    cv.morphologyEx(bd, bd, cv.MORPH_CLOSE, keep(cv.Mat.ones(9, 9, cv.CV_8U)));
+    cv.morphologyEx(bd, bd, cv.MORPH_OPEN, keep(cv.Mat.ones(5, 5, cv.CV_8U)));
+    bins.push(bd);
+  } catch (err) { console.error(err); }
+  return bins;
+}
+
+/* ジャケットの四隅を探す（最も外側の、輪郭に密着した四角形を採用） */
 function findQuad(small) {
   const total = small.rows * small.cols, areaMin = total * 0.08, areaMax = total * 0.9;
-  const del = [];
-  const keep = (x) => { del.push(x); return x; };
+  const del = [], keep = (x) => { del.push(x); return x; };
   try {
-    const g = keep(new cv.Mat());
-    cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(g, g, new cv.Size(5, 5), 0);
-    const bins = [];
-    const k = keep(cv.Mat.ones(5, 5, cv.CV_8U));
-    for (const [lo, hi] of [[30, 90], [60, 160]]) {
-      const e = keep(new cv.Mat());
-      cv.Canny(g, e, lo, hi);
-      cv.morphologyEx(e, e, cv.MORPH_CLOSE, k);
-      bins.push(e);
-    }
-    const o = keep(new cv.Mat()), oi = keep(new cv.Mat());
-    cv.threshold(g, o, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-    cv.bitwise_not(o, oi);
-    bins.push(o, oi);
-    // 背景色（画像の周辺の色）からの距離で分ける方法：模様や影に強く、低コントラストにも効く
-    try {
-      const rgb = keep(new cv.Mat()), lab = keep(new cv.Mat());
-      cv.cvtColor(small, rgb, cv.COLOR_RGBA2RGB);
-      cv.cvtColor(rgb, lab, cv.COLOR_RGB2Lab);
-      const W = lab.cols, H = lab.rows, d = lab.data, bw = Math.max(3, Math.round(Math.min(W, H) * 0.04));
-      const samp = [[], [], []];
-      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        if (x < bw || y < bw || x >= W - bw || y >= H - bw) { const i = (y * W + x) * 3; samp[0].push(d[i]); samp[1].push(d[i+1]); samp[2].push(d[i+2]); }
-      }
-      const med = samp.map(a => { a.sort((u, v) => u - v); return a[a.length >> 1]; });
-      const dist = keep(new cv.Mat(H, W, cv.CV_8UC1)), dd = dist.data;
-      for (let i = 0, n = W * H; i < n; i++) {
-        const dl = d[i*3] - med[0], da = d[i*3+1] - med[1], db = d[i*3+2] - med[2];
-        dd[i] = Math.min(255, Math.sqrt(dl * dl + da * da + db * db) * 4);
-      }
-      cv.GaussianBlur(dist, dist, new cv.Size(7, 7), 0);
-      const bd = keep(new cv.Mat());
-      cv.threshold(dist, bd, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-      const k2 = keep(cv.Mat.ones(9, 9, cv.CV_8U));
-      cv.morphologyEx(bd, bd, cv.MORPH_CLOSE, k2);
-      cv.morphologyEx(bd, bd, cv.MORPH_OPEN, keep(cv.Mat.ones(5, 5, cv.CV_8U)));
-      bins.push(bd);
-    } catch (err) { console.error(err); }
+    const bins = makeBins(small, keep);
     let best = null, bestA = 0;
     for (const b of bins) {
       const cs = keep(new cv.MatVector()), h = keep(new cv.Mat());
@@ -241,7 +266,7 @@ function findQuad(small) {
             }
             ap.delete();
           }
-          if (!quad) { // 四角に近似できない場合は、回転した外接長方形で代用
+          if (!quad) {
             const rr = cv.minAreaRect(hull), ra = rr.size.width * rr.size.height;
             if (ra > 0 && cv.contourArea(hull) / ra > 0.85) quad = cv.RotatedRect.points(rr).map(v => ({ x:v.x, y:v.y }));
           }
@@ -257,49 +282,148 @@ function findQuad(small) {
     return best;
   } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
-function deskew(srcCanvas) {
-  if (!state.cvReady) return { canvas:srcCanvas, fixed:false, reason:'（OpenCV未読込のため補正なし）' };
-  const mats = [];
-  const M = (x) => { mats.push(x); return x; };
+
+/* 円（レコードのラベルなど）を探す：円らしさの高い外形を採用し、楕円として当てはめる */
+function findCircle(small) {
+  const W = small.cols, H = small.rows, total = W * H;
+  const del = [], keep = (x) => { del.push(x); return x; };
   try {
-    // 検出は縮小画像で行い、変換は元解像度で行う
-    const full = M(cv.imread(srcCanvas));
+    const bins = makeBins(small, keep);
+    let best = null, bestA = 0;
+    const m = Math.min(W, H) * 0.015;
+    for (const b of bins) {
+      const cs = keep(new cv.MatVector()), h = keep(new cv.Mat());
+      cv.findContours(b, cs, h, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+      for (let i = 0; i < cs.size(); i++) {
+        const c = cs.get(i), a = cv.contourArea(c);
+        if (a > total * 0.03 && a < total * 0.9 && c.rows >= 5) {
+          const per = cv.arcLength(c, true), circ = 4 * Math.PI * a / (per * per + 1e-9);
+          if (circ > 0.8) {
+            const bb = cv.boundingRect(c);
+            if (bb.x > m && bb.y > m && bb.x + bb.width < W - m && bb.y + bb.height < H - m) {
+              const el = cv.fitEllipse(c);
+              const ea = Math.PI * el.size.width * el.size.height / 4;
+              const ar = Math.min(el.size.width, el.size.height) / Math.max(el.size.width, el.size.height);
+              const fit = a / (ea + 1e-9);
+              if (fit > 0.9 && fit < 1.1 && ar > 0.55 && a > bestA) {
+                best = { cx:el.center.x, cy:el.center.y, w:el.size.width, h:el.size.height, angle:el.angle };
+                bestA = a;
+              }
+            }
+          }
+        }
+        c.delete();
+      }
+    }
+    return best;
+  } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
+/* full: RGBA の cv.Mat。戻り値の out は呼び出し側で delete する */
+function processMat(full, opts) {
+  const mats = [], M = (x) => { mats.push(x); return x; };
+  try {
     const scale = 800 / Math.max(full.cols, full.rows);
     const small = M(new cv.Mat());
     cv.resize(full, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
-    const quad = findQuad(small);
-    if (!quad) return { canvas:srcCanvas, fixed:false, reason:'（枠検出できず原画像）' };
-    let pts = quad.map(q => ({ x:q.x / scale, y:q.y / scale }));
-    { // 検出は内側に寄りがちなので、中心から外側へ1.5%広げて縁の欠けを防ぐ
-      const cx = pts.reduce((u, p) => u + p.x, 0) / 4, cy = pts.reduce((u, p) => u + p.y, 0) / 4, g = 1.015;
-      pts = pts.map(p => ({ x:Math.max(0, Math.min(full.cols - 1, cx + (p.x - cx) * g)), y:Math.max(0, Math.min(full.rows - 1, cy + (p.y - cy) * g)) }));
+    const want = opts.shape;
+    let kind = null, found = null;
+    if (want === 'auto' || want === 'rect') { const q = findQuad(small); if (q) { kind = 'rect'; found = q; } }
+    if (!kind && (want === 'auto' || want === 'circle')) { const c = findCircle(small); if (c) { kind = 'circle'; found = c; } }
+    if (!kind) return { out:null, kind:'none',
+      reason: want === 'circle' ? '（円を検出できず原画像）' : want === 'rect' ? '（枠を検出できず原画像）' : '（枠も円も検出できず原画像）' };
+
+    if (kind === 'rect') {
+      let pts = found.map(q => ({ x:q.x / scale, y:q.y / scale }));
+      { // 検出は内側に寄りがちなので、中心から外側へ1.5%広げて縁の欠けを防ぐ
+        const cx = pts.reduce((u, p) => u + p.x, 0) / 4, cy = pts.reduce((u, p) => u + p.y, 0) / 4, g = 1.015;
+        pts = pts.map(p => ({ x:Math.max(0, Math.min(full.cols - 1, cx + (p.x - cx) * g)), y:Math.max(0, Math.min(full.rows - 1, cy + (p.y - cy) * g)) }));
+      }
+      const [tl, tr, br, bl] = orderPts(pts);
+      const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+      let w = (dist(tl, tr) + dist(bl, br)) / 2, hh = (dist(tl, bl) + dist(tr, br)) / 2;
+      let square = false;
+      if (opts.ratio === 'square' && w / hh > 0.85 && w / hh < 1.18) { w = hh = (w + hh) / 2; square = true; } // LPジャケットなど：正方形に整える
+      const k = Math.min(1, 3200 / Math.max(w, hh)); w = Math.round(w * k); hh = Math.round(hh * k);
+      const src4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
+      const dst4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, hh, 0, hh]));
+      const T = M(cv.getPerspectiveTransform(src4, dst4));
+      const warped = new cv.Mat();
+      cv.warpPerspective(full, warped, T, new cv.Size(w, hh), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+      if (opts.ratio === 'square' && !square && w !== hh) { // 正方形でない物は、歪めずに白い余白で正方形にする
+        const side = Math.max(w, hh);
+        const sq = new cv.Mat(side, side, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255));
+        const roi = sq.roi(new cv.Rect(Math.round((side - w) / 2), Math.round((side - hh) / 2), w, hh));
+        warped.copyTo(roi); roi.delete(); warped.delete();
+        return { out:sq, kind:'rect', reason:'' };
+      }
+      return { out:warped, kind:'rect', reason:'' };
     }
-    const [tl, tr, br, bl] = orderPts(pts);
-    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-    let w = Math.round((dist(tl, tr) + dist(bl, br)) / 2), hh = Math.round((dist(tl, bl) + dist(tr, br)) / 2);
-    const k = Math.min(1, 3200 / Math.max(w, hh)); w = Math.round(w * k); hh = Math.round(hh * k);
-    const src4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
-    const dst4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, hh, 0, hh]));
-    const T = M(cv.getPerspectiveTransform(src4, dst4));
-    const out = M(new cv.Mat());
-    cv.warpPerspective(full, out, T, new cv.Size(w, hh), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-    const oc = document.createElement('canvas'); cv.imshow(oc, out);
-    return { canvas:oc, fixed:true };
-  } catch (err) {
-    console.error(err); return { canvas:srcCanvas, fixed:false, reason:'（補正エラー: ' + err + '）' };
+
+    // 円：斜めから撮って楕円に見えていても、真円に戻して円形に切り抜く（外側は白）
+    const cx = found.cx / scale, cy = found.cy / scale;
+    let a = found.w / scale / 2 * 1.02, b = found.h / scale / 2 * 1.02;
+    const R = Math.round(Math.min(1600, Math.max(a, b)));
+    const th = found.angle * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
+    const A = M(cv.matFromArray(2, 3, cv.CV_64FC1, [
+      sx * cs,  sx * sn, R - sx * (cx * cs + cy * sn),
+     -sy * sn,  sy * cs, R - sy * (-cx * sn + cy * cs) ]));
+    const warped = M(new cv.Mat());
+    cv.warpAffine(full, warped, A, new cv.Size(2 * R, 2 * R), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+    const mask = M(cv.Mat.zeros(2 * R, 2 * R, cv.CV_8UC1));
+    cv.circle(mask, new cv.Point(R, R), R - 1, new cv.Scalar(255), -1);
+    const out = new cv.Mat(2 * R, 2 * R, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255));
+    warped.copyTo(out, mask);
+    return { out, kind:'circle', reason:'' };
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
-$('btnFix').onclick = () => { // 補正ON → 補正OFF → 補正ON＋原本も保存 の順に切り替え
-  if (state.fix && !state.keepRaw) { state.fix = false; state.keepRaw = false; }
-  else if (!state.fix) { state.fix = true; state.keepRaw = true; }
-  else { state.fix = true; state.keepRaw = false; }
-  $('btnFix').classList.toggle('on', state.fix);
-  $('btnFix').textContent = !state.fix ? '補正 OFF' : state.keepRaw ? '補正+原本' : '補正 ON';
-};
 
-/* ---------- 撮影 → 補正 → リネーム → アップロード ---------- */
+/* ピントの目安：画像の細部（ラプラシアンの分散）。値が小さいほどぼやけている */
+function sharpness(canvas) {
+  if (!state.cvReady) return null;
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const src = M(cv.imread(canvas)), s = 800 / Math.max(src.cols, src.rows);
+    const small = M(new cv.Mat()); cv.resize(src, small, new cv.Size(0, 0), Math.min(1, s), Math.min(1, s), cv.INTER_AREA);
+    const g = M(new cv.Mat()), lap = M(new cv.Mat()), mean = M(new cv.Mat()), sd = M(new cv.Mat());
+    cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY);
+    cv.Laplacian(g, lap, cv.CV_64F);
+    cv.meanStdDev(lap, mean, sd);
+    return Math.pow(sd.data64F[0], 2);
+  } catch (e) { return null; } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+/*@CORE-END*/
+
+/* ---------- 明るさの自動補正（全チャンネル共通の補正で色味を保つ） ---------- */
+function autoEnhance(canvas, circle) {
+  const ctx = canvas.getContext('2d'), W = canvas.width, H = canvas.height;
+  const img = ctx.getImageData(0, 0, W, H), d = img.data;
+  const hist = new Float64Array(256);
+  const cx = W / 2, cy = H / 2, r2 = (W / 2) * (W / 2);
+  let n = 0;
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+    if (circle && (x - cx) * (x - cx) + (y - cy) * (y - cy) > r2 * 0.95) continue;
+    const i = (y * W + x) * 4, Y = Math.round(0.299 * d[i] + 0.587 * d[i+1] + 0.114 * d[i+2]);
+    hist[Y]++; n++;
+  }
+  if (!n) return null;
+  let acc = 0, lo = 0, hi = 255;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= n * 0.005) { lo = v; break; } }
+  acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n * 0.005) { hi = v; break; } }
+  lo = Math.min(lo, 60); hi = Math.max(hi, 170);
+  const gain = 255 / (hi - lo);
+  let mean = 0; for (let v = 0; v < 256; v++) mean += hist[v] * Math.min(1, Math.max(0, (v - lo) * gain / 255)); mean /= n;
+  const gamma = Math.min(1.15, Math.max(0.85, Math.log(0.48) / Math.log(Math.max(0.05, Math.min(0.95, mean)))));
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) lut[v] = Math.round(255 * Math.pow(Math.min(1, Math.max(0, (v - lo) * gain / 255)), gamma));
+  for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i+1] = lut[d[i+1]]; d[i+2] = lut[d[i+2]]; }
+  ctx.putImageData(img, 0, 0);
+  return { lo, hi, gamma:+gamma.toFixed(2) };
+}
+
+/* ---------- 撮影 → 切り抜き → 補正 → リネーム → アップロード ---------- */
 const pad = n => String(n).padStart(2, '0');
-const toBlob = c => new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+const toBlob = c => new Promise(r => c.toBlob(r, 'image/jpeg', 0.93));
 const toB64 = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result.split(',')[1]); f.readAsDataURL(b); });
 async function postFile(url, token, name, blob) {
   const res = await fetch(url, { method:'POST', headers:{ 'Content-Type':'text/plain' },
@@ -307,14 +431,13 @@ async function postFile(url, token, name, blob) {
   const j = await res.json();
   if (!j.ok) throw new Error(j.error || 'upload failed');
 }
-
 function cfg() {
   const url = store.get('url'), token = store.get('token');
   if (!url || !token) { $('dlg').showModal(); return null; }
   return { url, token };
 }
+const KIND = { rect:'四角を切り抜き', circle:'円を切り抜き', none:'' };
 
-/* 1枚分の処理：補正 → リネーム → アップロード（失敗したら共有ボタンに残す） */
 async function handleCanvas(c, { url, token }) {
   state.seq++;
   const name = `${state.code || 'nobarcode'}_${pad(state.seq)}.jpg`;
@@ -322,12 +445,32 @@ async function handleCanvas(c, { url, token }) {
   state.busy++;
   let blob = null;
   try {
-    const r = state.fix ? deskew(c) : { canvas:c, fixed:false };
-    blob = await toBlob(r.canvas);
+    let out = c, kind = 'none', reason = '';
+    if (state.shape !== 'none') {
+      if (!state.cvReady) reason = '（OpenCV未読込のため切り抜きなし）';
+      else {
+        const full = cv.imread(c);
+        let res = null;
+        try { res = processMat(full, { shape:state.shape, ratio:state.ratio }); }
+        finally { full.delete(); }
+        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; }
+        else reason = res.reason;
+      }
+    }
+    if (kind === 'none' && state.ratio === 'square') { // 切り抜けなかった場合も、画角が正方形なら中央を正方形に
+      const s = Math.min(c.width, c.height), sq = document.createElement('canvas');
+      sq.width = sq.height = s; sq.getContext('2d').drawImage(c, (c.width - s) / 2, (c.height - s) / 2, s, s, 0, 0, s, s);
+      out = sq; reason += '（中央を正方形に切り出し）';
+    }
+    let note = '';
+    if (state.enhance) { const e = autoEnhance(out, kind === 'circle'); if (e) note = `明るさ補正 γ${e.gamma}`; }
+    const sharp = sharpness(out);
+    blob = await toBlob(out);
     $('preview').src = URL.createObjectURL(blob); $('preview').style.display = 'block';
     await postFile(url, token, name, blob);
-    log(`${name} 保存${r.fixed ? '（補正済）' : (r.reason || '')}`, 'ok');
-    if (state.keepRaw && r.fixed) { // 補正前の元画像も別名で残す（切り抜きが外れたときの保険）
+    log(`${name} 保存 ${KIND[kind]}${reason} ${note}`.trim(), 'ok');
+    if (sharp !== null && sharp < 120) log(`${name}：ピントが甘い可能性があります（撮り直し推奨）`, 'warn');
+    if (state.keepRaw && kind !== 'none') {
       try { await postFile(url, token, name.replace('.jpg', '_raw.jpg'), await toBlob(c)); log(name.replace('.jpg', '_raw.jpg') + ' 保存（原本）', 'ok'); }
       catch (e2) { log('原本の保存に失敗: ' + e2.message, 'ng'); }
     }
@@ -338,44 +481,56 @@ async function handleCanvas(c, { url, token }) {
   state.busy--;
 }
 
-/* プレビュー映像からの撮影（手早く撮る用。画素数は映像と同じ） */
-$('shutter').onclick = async () => {
-  if (!video.videoWidth) return;
-  const conf = cfg(); if (!conf) return;
-  const c = document.createElement('canvas');
-  c.width = video.videoWidth; c.height = video.videoHeight;
-  c.getContext('2d').drawImage(video, 0, 0);
-  navigator.vibrate && navigator.vibrate(30);
-  handleCanvas(c, conf);
-};
-
-/* 高画質：iPhone標準カメラで撮る（または写真から選ぶ）→ そのまま補正・保存 */
-$('btnPhoto').onclick = () => { if (cfg()) $('fileIn').click(); };
-$('fileIn').onchange = async () => {
-  const files = [...$('fileIn').files]; $('fileIn').value = '';
+async function fileToCanvas(f) {
+  const url = URL.createObjectURL(f);
+  try {
+    const img = new Image(); img.src = url; await img.decode(); // 向き(EXIF)はブラウザが反映する
+    const k = Math.min(1, 4096 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c;
+  } finally { URL.revokeObjectURL(url); }
+}
+async function handleFiles(input) {
+  const files = [...input.files]; input.value = '';
   const conf = cfg(); if (!conf) return;
   for (const f of files) {
-    try {
-      const url = URL.createObjectURL(f);
-      const img = new Image(); img.src = url; await img.decode(); // 向き(EXIF)はブラウザが反映する
-      const long = Math.max(img.naturalWidth, img.naturalHeight), k = Math.min(1, 4096 / long);
-      const c = document.createElement('canvas');
-      c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      await handleCanvas(c, conf);
-    } catch (e) { log('写真を読み込めませんでした: ' + e.message, 'ng'); }
+    try { await handleCanvas(await fileToCanvas(f), conf); }
+    catch (e) { log('写真を読み込めませんでした: ' + e.message, 'ng'); }
   }
-};
+}
+$('shutter').onclick = () => { if (cfg()) $('fileCam').click(); };   // 標準カメラを直接起動
+$('btnLib').onclick = () => { if (cfg()) $('fileLib').click(); };    // 撮影済みの写真を選ぶ
+$('fileCam').onchange = () => handleFiles($('fileCam'));
+$('fileLib').onchange = () => handleFiles($('fileLib'));
 
-/* ---------- 設定・表示 ---------- */
+/* ---------- オプション（形状・画角・明るさ・原本） ---------- */
+const SHAPES = [['auto', '自動'], ['rect', '四角'], ['circle', '円'], ['none', '切抜なし']];
+function applyOpts() {
+  $('optShape').textContent = '形状 ' + SHAPES.find(s => s[0] === state.shape)[1];
+  $('optShape').classList.toggle('on', state.shape !== 'auto');
+  $('optRatio').textContent = '画角 ' + (state.ratio === 'square' ? '正方形' : '元');
+  $('optRatio').classList.toggle('on', state.ratio === 'square');
+  $('optEnh').textContent = '明るさ ' + (state.enhance ? '自動' : 'なし'); $('optEnh').classList.toggle('on', state.enhance);
+  $('optRaw').textContent = '原本 ' + (state.keepRaw ? '保存する' : '保存しない'); $('optRaw').classList.toggle('on', state.keepRaw);
+  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw }));
+}
+$('optShape').onclick = () => { const i = SHAPES.findIndex(s => s[0] === state.shape); state.shape = SHAPES[(i + 1) % SHAPES.length][0]; applyOpts(); };
+$('optRatio').onclick = () => { state.ratio = state.ratio === 'orig' ? 'square' : 'orig'; applyOpts(); };
+$('optEnh').onclick = () => { state.enhance = !state.enhance; applyOpts(); };
+$('optRaw').onclick = () => { state.keepRaw = !state.keepRaw; applyOpts(); };
+try { Object.assign(state, JSON.parse(store.get('opts') || '{}')); } catch (e) {}
+applyOpts();
+
+/* ---------- 設定・共有（失敗した写真の手動送信）・表示 ---------- */
+$('btnSet').onclick = () => { $('cfgUrl').value = store.get('url'); $('cfgToken').value = store.get('token'); $('dlg').showModal(); };
 function updateSend() {
   $('btnSend').style.display = state.files.length ? '' : 'none';
   $('btnSend').textContent = '共有 ' + state.files.length;
 }
-$('btnSet').onclick = () => { $('cfgUrl').value = store.get('url'); $('cfgToken').value = store.get('token'); $('dlg').showModal(); };
 $('btnSend').onclick = async () => {
-  if (!state.files.length) { log('送信する写真がありません', 'ng'); return; }
+  if (!state.files.length) return;
   const files = state.files.slice();
   try {
     if (navigator.canShare && navigator.canShare({ files })) {
@@ -390,10 +545,6 @@ function render() {
   const el = $('code');
   el.textContent = state.code || 'バーコード未設定'; el.classList.toggle('empty', !state.code);
   $('count').textContent = state.code ? `${state.seq}枚目まで` : '';
-}
-function log(msg, cls) {
-  const d = document.createElement('div'); d.className = cls || ''; d.textContent = msg;
-  $('log').prepend(d);
 }
 startCamera();
 </script>
