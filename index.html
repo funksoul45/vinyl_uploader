@@ -120,7 +120,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v7');
+log('バージョン v8');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -306,6 +306,68 @@ function findQuad(small, deep) {
   } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
+
+/* 四角形の辺を精密に当て直す：各辺の近くで「明るさが最も変わる位置」を多数拾い、
+   外れ値（はみ出したレコード、擦れ、影）に強い直線当てはめ（RANSAC）で4辺を求め、交点を角にする。
+   これにより、近似多角形で生じる傾き・角のずれを補正する。 */
+function refineQuad(gm, quad) {
+  const W = gm.cols, H = gm.rows, d = gm.data;
+  const px = (x, y) => { // 双一次補間
+    x = Math.max(0, Math.min(W - 1.001, x)); y = Math.max(0, Math.min(H - 1.001, y));
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * W + x0;
+    return d[i] * (1 - fx) * (1 - fy) + d[i + 1] * fx * (1 - fy) + d[i + W] * (1 - fx) * fy + d[i + W + 1] * fx * fy;
+  };
+  const P = orderPts(quad), lines = [];
+  for (let k = 0; k < 4; k++) {
+    const a = P[k], b = P[(k + 1) % 4], dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+    if (len < 20) return null;
+    const ux = dx / len, uy = dy / len, nx = uy, ny = -ux; // 外向き法線（時計回り順）
+    const band = Math.max(8, Math.min(70, len * 0.07)), pts = [];
+    for (let i = 0; i < 60; i++) {
+      const f = 0.08 + 0.84 * i / 59, cx = a.x + dx * f, cy = a.y + dy * f;
+      const prof = [];
+      let bestM = 0;
+      for (let t = -band; t <= band; t += 0.5) {
+        const m = Math.abs(px(cx + nx * (t + 2), cy + ny * (t + 2)) - px(cx + nx * (t - 2), cy + ny * (t - 2)));
+        prof.push([t, m]); if (m > bestM) bestM = m;
+      }
+      if (bestM > 8) { // 外側から内側へ見て、最初に十分強い変化がある位置＝物体の輪郭（影や二重線に惑わされにくい）
+        let k2 = prof.length - 1; while (k2 > 0 && prof[k2][1] < bestM * 0.55) k2--;
+        while (k2 > 0 && prof[k2 - 1][1] >= prof[k2][1]) k2--;  // その山の頂点へ
+        pts.push({ x:cx + nx * prof[k2][0], y:cy + ny * prof[k2][0] });
+      }
+    }
+    if (pts.length < 20) return null;
+    // RANSAC
+    let bestIn = null;
+    for (let it = 0; it < 200; it++) {
+      const p = pts[(Math.random() * pts.length) | 0], q = pts[(Math.random() * pts.length) | 0];
+      const vx = q.x - p.x, vy = q.y - p.y, vl = Math.hypot(vx, vy);
+      if (vl < len * 0.2) continue;
+      const inl = pts.filter(r => Math.abs((r.x - p.x) * vy - (r.y - p.y) * vx) / vl < 2.2);
+      if (!bestIn || inl.length > bestIn.length) bestIn = inl;
+    }
+    if (!bestIn || bestIn.length < pts.length * 0.35) return null;
+    // 最小二乗（主成分）で直線を求める
+    const mx = bestIn.reduce((u, r) => u + r.x, 0) / bestIn.length, my = bestIn.reduce((u, r) => u + r.y, 0) / bestIn.length;
+    let sxx = 0, sxy = 0, syy = 0;
+    for (const r of bestIn) { sxx += (r.x - mx) ** 2; sxy += (r.x - mx) * (r.y - my); syy += (r.y - my) ** 2; }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    lines.push({ x:mx, y:my, dx:Math.cos(th), dy:Math.sin(th) });
+  }
+  const meet = (l1, l2) => { // 2直線の交点
+    const det = l1.dx * (-l2.dy) - l1.dy * (-l2.dx);
+    if (Math.abs(det) < 1e-6) return null;
+    const rx = l2.x - l1.x, ry = l2.y - l1.y, t = (rx * (-l2.dy) - ry * (-l2.dx)) / det;
+    return { x:l1.x + l1.dx * t, y:l1.y + l1.dy * t };
+  };
+  const out = [meet(lines[3], lines[0]), meet(lines[0], lines[1]), meet(lines[1], lines[2]), meet(lines[2], lines[3])];
+  if (out.some(p => !p)) return null;
+  const lim = Math.max(W, H) * 0.08; // もとの検出から大きく外れたら採用しない
+  for (let i = 0; i < 4; i++) if (Math.hypot(out[i].x - P[i].x, out[i].y - P[i].y) > lim) return null;
+  return looksLikeJacket(out, W, H) ? out : null;
+}
+
 /* 円（レコードのラベルなど）を探す：円らしさの高い外形を採用し、楕円として当てはめる */
 function findCircle(small, deep) {
   const W = small.cols, H = small.rows, total = W * H;
@@ -360,9 +422,16 @@ function processMat(full, opts) {
       reason: want === 'circle' ? '（円を検出できず原画像）' : want === 'rect' ? '（枠を検出できず原画像）' : '（枠も円も検出できず原画像）' };
 
     if (kind === 'rect') {
-      let pts = found.map(q => ({ x:q.x / scale, y:q.y / scale }));
-      { // 検出は内側に寄りがちなので、中心から外側へ1.5%広げて縁の欠けを防ぐ
-        const cx = pts.reduce((u, p) => u + p.x, 0) / 4, cy = pts.reduce((u, p) => u + p.y, 0) / 4, g = 1.015;
+      let pts = found.map(q => ({ x:q.x / scale, y:q.y / scale })), refined = false;
+      { // 4辺を精密に当て直す（中解像度の画像で行う）
+        const s2 = Math.min(1, 1600 / Math.max(full.cols, full.rows));
+        const mid = M(new cv.Mat()); cv.resize(full, mid, new cv.Size(0, 0), s2, s2, cv.INTER_AREA);
+        const gm = M(new cv.Mat()); cv.cvtColor(mid, gm, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(gm, gm, new cv.Size(0, 0), 1.5);
+        const rq = refineQuad(gm, pts.map(p => ({ x:p.x * s2, y:p.y * s2 })));
+        if (rq) { pts = rq.map(p => ({ x:p.x / s2, y:p.y / s2 })); refined = true; }
+      }
+      { // 精密化できなかった場合のみ、検出が内側に寄りがちなので中心から1.5%広げる
+        const cx = pts.reduce((u, p) => u + p.x, 0) / 4, cy = pts.reduce((u, p) => u + p.y, 0) / 4, g = refined ? 1.0 : 1.015;
         pts = pts.map(p => ({ x:Math.max(0, Math.min(full.cols - 1, cx + (p.x - cx) * g)), y:Math.max(0, Math.min(full.rows - 1, cy + (p.y - cy) * g)) }));
       }
       const [tl, tr, br, bl] = orderPts(pts);
