@@ -15,6 +15,8 @@
   #code { font-size:20px; font-weight:700; letter-spacing:.04em; font-variant-numeric:tabular-nums; }
   #code.empty { color:var(--dim); font-weight:400; font-size:15px; }
   #count { color:var(--dim); font-size:14px; white-space:nowrap; }
+  #cvstat { font-size:12px; color:var(--dim); white-space:nowrap; }
+  #cvstat.ok { color:var(--ok); } #cvstat.ng { color:var(--ng); }
   #stage { position:relative; flex:1; min-height:0; background:#000; }
   video { width:100%; height:100%; object-fit:cover; }
   #hint { position:absolute; left:0; right:0; bottom:12px; text-align:center; font-size:14px;
@@ -43,6 +45,7 @@
   <div id="top">
     <div id="code" class="empty">バーコード未設定</div>
     <div id="count"></div>
+    <div id="cvstat">補正エンジン 読込中…</div>
   </div>
   <div id="stage">
     <video id="video" playsinline muted autoplay></video>
@@ -98,8 +101,20 @@ const CV_URLS = [
   'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
   'https://docs.opencv.org/4.10.0/opencv.js'
 ];
+let cvResolve; const cvPromise = new Promise(r => { cvResolve = r; });
+function markReady() {
+  if (state.cvReady) return;
+  state.cvReady = true; cvResolve(true);
+  $('cvstat').textContent = '補正エンジン 準備OK'; $('cvstat').className = 'ok';
+  log('補正エンジン準備OK', 'ok');
+}
+async function waitCV(ms) { // 準備できるまで待つ（待たずに撮ると、切り抜きなしで保存されてしまうため）
+  if (state.cvReady) return true;
+  log('補正エンジンの準備を待っています…（準備できたら自動で続きます）', 'warn');
+  return await Promise.race([cvPromise, new Promise(r => setTimeout(() => r(false), ms))]);
+}
 function loadCV(i = 0) {
-  if (i >= CV_URLS.length) { log('補正エンジンを読み込めませんでした（通信を確認してください）', 'ng'); return; }
+  if (i >= CV_URLS.length) { $('cvstat').textContent = '補正エンジン 失敗'; $('cvstat').className = 'ng'; log('補正エンジンを読み込めませんでした（通信を確認してください）', 'ng'); return; }
   const sc = document.createElement('script');
   sc.src = CV_URLS[i];
   sc.onerror = () => { sc.remove(); loadCV(i + 1); };
@@ -107,20 +122,20 @@ function loadCV(i = 0) {
     const t0 = Date.now();
     const poll = () => {
       let c = window.cv;
-      if (c && c.Mat) { state.cvReady = true; log('補正エンジン準備OK', 'ok'); return; }
+      if (c && c.Mat) { markReady(); return; }
       if (c && typeof c.then === 'function' && !poll.hooked) {
         poll.hooked = true;
         try { c.then(m => { if (m && m.Mat) window.cv = m; }); } catch (e) {}
       }
-      if (c && !c.Mat && !poll.rt) { poll.rt = true; try { c.onRuntimeInitialized = () => { if (window.cv && window.cv.Mat) state.cvReady = true; }; } catch (e) {} }
-      if (Date.now() - t0 > 90000) { log('補正エンジンの初期化に時間がかかっています', 'ng'); return; }
+      if (c && !c.Mat && !poll.rt) { poll.rt = true; try { c.onRuntimeInitialized = () => { if (window.cv && window.cv.Mat) markReady(); }; } catch (e) {} }
+      if (Date.now() - t0 > 90000) { $('cvstat').textContent = '補正エンジン 失敗'; $('cvstat').className = 'ng'; log('補正エンジンの初期化に時間がかかっています', 'ng'); return; }
       setTimeout(poll, 400);
     };
     poll();
   };
   document.head.appendChild(sc);
 }
-log('バージョン v8');
+log('バージョン v10');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -264,13 +279,13 @@ function grabBin(small, keep) {
   return big;
 }
 
-/* ジャケットの四隅を探す（最も外側の、輪郭に密着した四角形を採用） */
-function findQuad(small, deep) {
+/* ジャケットの四隅の候補を集める（複数の近似方法 × 複数の2値画像）。面積の大きい順に最大12件 */
+function quadCandidates(small, deep) {
   const total = small.rows * small.cols, areaMin = total * 0.04, areaMax = total * 0.9;
   const del = [], keep = (x) => { del.push(x); return x; };
+  const out = [];
   try {
     const bins = makeBins(small, keep, deep);
-    let best = null, bestA = 0;
     for (const b of bins) {
       const cs = keep(new cv.MatVector()), h = keep(new cv.Mat());
       cv.findContours(b, cs, h, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
@@ -279,33 +294,35 @@ function findQuad(small, deep) {
         if (a > areaMin && a < areaMax) {
           const hull = new cv.Mat();
           cv.convexHull(c, hull, false, true);
-          let quad = null;
+          const ha = cv.contourArea(hull) + 1e-9, quads = [];
           for (const eps of [0.02, 0.03, 0.05]) {
             const ap = new cv.Mat();
             cv.approxPolyDP(hull, ap, eps * cv.arcLength(hull, true), true);
-            if (ap.rows === 4) {
-              quad = []; for (let j = 0; j < 4; j++) quad.push({ x:ap.data32S[j*2], y:ap.data32S[j*2+1] });
-              ap.delete(); break;
-            }
+            if (ap.rows === 4) { const q = []; for (let j = 0; j < 4; j++) q.push({ x:ap.data32S[j*2], y:ap.data32S[j*2+1] }); quads.push(q); }
             ap.delete();
           }
-          if (!quad) {
-            const rr = cv.minAreaRect(hull), ra = rr.size.width * rr.size.height;
-            if (ra > 0 && cv.contourArea(hull) / ra > 0.85) quad = cv.RotatedRect.points(rr).map(v => ({ x:v.x, y:v.y }));
-          }
-          if (quad && looksLikeJacket(quad, small.cols, small.rows)) {
-            const qa = polyArea(orderPts(quad)), fit = qa / (cv.contourArea(hull) + 1e-9);
-            if (fit > 0.88 && fit < 1.12 && qa > bestA) { best = quad; bestA = qa; }
-          }
+          quads.push(cv.RotatedRect.points(cv.minAreaRect(hull)).map(v => ({ x:v.x, y:v.y }))); // 外接する回転長方形（角が欠けた輪郭にも強い）
+          for (const q of quads) if (looksLikeJacket(q, small.cols, small.rows)) { const qa = polyArea(orderPts(q)); out.push({ quad:q, area:qa, fit:qa / ha }); }
           hull.delete();
         }
         c.delete();
       }
     }
-    return best;
   } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
+  out.sort((u, v) => v.area - u.area);
+  const uniq = [], diag = Math.hypot(small.cols, small.rows);
+  for (const c of out) {
+    const P = orderPts(c.quad);
+    if (uniq.every(u => { const Q = orderPts(u.quad); return P.some((p, i) => Math.hypot(p.x - Q[i].x, p.y - Q[i].y) > diag * 0.02); })) uniq.push(c);
+    if (uniq.length >= 12) break;
+  }
+  return uniq;
 }
-
+/* 単独の最良候補（輪郭に密着した、最も外側の四角形） */
+function findQuad(small, deep) {
+  const c = quadCandidates(small, deep).filter(x => x.fit > 0.88 && x.fit < 1.12);
+  return c.length ? c[0].quad : null;
+}
 
 /* 四角形の辺を精密に当て直す：各辺の近くで「明るさが最も変わる位置」を多数拾い、
    外れ値（はみ出したレコード、擦れ、影）に強い直線当てはめ（RANSAC）で4辺を求め、交点を角にする。
@@ -317,12 +334,12 @@ function refineQuad(gm, quad) {
     const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * W + x0;
     return d[i] * (1 - fx) * (1 - fy) + d[i + 1] * fx * (1 - fy) + d[i + W] * (1 - fx) * fy + d[i + W + 1] * fx * fy;
   };
-  const P = orderPts(quad), lines = [];
+  const P = orderPts(quad), lines = [], fracs = [];
   for (let k = 0; k < 4; k++) {
     const a = P[k], b = P[(k + 1) % 4], dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
     if (len < 20) return null;
     const ux = dx / len, uy = dy / len, nx = uy, ny = -ux; // 外向き法線（時計回り順）
-    const band = Math.max(8, Math.min(70, len * 0.07)), pts = [];
+    const band = Math.max(8, Math.min(90, len * 0.10)), pts = [];
     for (let i = 0; i < 60; i++) {
       const f = 0.08 + 0.84 * i / 59, cx = a.x + dx * f, cy = a.y + dy * f;
       const prof = [];
@@ -353,7 +370,7 @@ function refineQuad(gm, quad) {
     let sxx = 0, sxy = 0, syy = 0;
     for (const r of bestIn) { sxx += (r.x - mx) ** 2; sxy += (r.x - mx) * (r.y - my); syy += (r.y - my) ** 2; }
     const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
-    lines.push({ x:mx, y:my, dx:Math.cos(th), dy:Math.sin(th) });
+    lines.push({ x:mx, y:my, dx:Math.cos(th), dy:Math.sin(th) }); fracs.push(bestIn.length / 60);
   }
   const meet = (l1, l2) => { // 2直線の交点
     const det = l1.dx * (-l2.dy) - l1.dy * (-l2.dx);
@@ -363,9 +380,9 @@ function refineQuad(gm, quad) {
   };
   const out = [meet(lines[3], lines[0]), meet(lines[0], lines[1]), meet(lines[1], lines[2]), meet(lines[2], lines[3])];
   if (out.some(p => !p)) return null;
-  const lim = Math.max(W, H) * 0.08; // もとの検出から大きく外れたら採用しない
+  const lim = Math.max(W, H) * 0.14; // もとの検出から大きく外れたら採用しない
   for (let i = 0; i < 4; i++) if (Math.hypot(out[i].x - P[i].x, out[i].y - P[i].y) > lim) return null;
-  return looksLikeJacket(out, W, H) ? out : null;
+  return looksLikeJacket(out, W, H) ? { quad:out, minFrac:Math.min(...fracs), meanFrac:fracs.reduce((u, v) => u + v, 0) / 4 } : null;
 }
 
 /* 円（レコードのラベルなど）を探す：円らしさの高い外形を採用し、楕円として当てはめる */
@@ -408,13 +425,35 @@ function findCircle(small, deep) {
 function processMat(full, opts) {
   const mats = [], M = (x) => { mats.push(x); return x; };
   try {
-    const scale = 800 / Math.max(full.cols, full.rows);
+    const scale = 800 / Math.max(full.cols, full.rows), s2 = Math.min(1, 1600 / Math.max(full.cols, full.rows));
     const small = M(new cv.Mat());
     cv.resize(full, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
     const want = opts.shape;
     let kind = null, found = null;
+    let gm = null; // 中解像度のグレー画像（辺の精密化用）
+    const tryRect = (deep) => {
+      const cs = quadCandidates(small, deep); if (!cs.length) return null;
+      const coarse = cs.find(x => x.fit > 0.88 && x.fit < 1.12) || null;
+      if (!gm) {
+        const mid = M(new cv.Mat()); gm = M(new cv.Mat());
+        cv.resize(full, mid, new cv.Size(0, 0), s2, s2, cv.INTER_AREA);
+        cv.cvtColor(mid, gm, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(gm, gm, new cv.Size(0, 0), 1.5);
+      }
+      let best = null;
+      for (const c of cs.slice(0, 10)) { // 候補ごとに4辺を当て直し、辺がしっかり見つかった最も外側のものを採用
+        if (coarse && (c.area < coarse.area * 0.75 || c.area > coarse.area * 1.4)) continue;
+        const r = refineQuad(gm, c.quad.map(p => ({ x:p.x / scale * s2, y:p.y / scale * s2 })));
+        if (r && r.meanFrac >= 0.6 && r.minFrac >= 0.4) {
+          const ar = polyArea(orderPts(r.quad));
+          if (!best || ar > best.area) best = { area:ar, pts:r.quad.map(p => ({ x:p.x / s2, y:p.y / s2 })) };
+        }
+      }
+      if (best) return { pts:best.pts, refined:true };
+      if (coarse) return { pts:coarse.quad.map(p => ({ x:p.x / scale, y:p.y / scale })), refined:false };
+      return null;
+    };
     for (const deep of [false, true]) { // まず通常の方法、見つからなければ GrabCut も併用
-      if (want === 'auto' || want === 'rect') { const q = findQuad(small, deep); if (q) { kind = 'rect'; found = q; } }
+      if (want === 'auto' || want === 'rect') { const r = tryRect(deep); if (r) { kind = 'rect'; found = r; } }
       if (!kind && (want === 'auto' || want === 'circle')) { const c = findCircle(small, deep); if (c) { kind = 'circle'; found = c; } }
       if (kind) break;
     }
@@ -422,14 +461,7 @@ function processMat(full, opts) {
       reason: want === 'circle' ? '（円を検出できず原画像）' : want === 'rect' ? '（枠を検出できず原画像）' : '（枠も円も検出できず原画像）' };
 
     if (kind === 'rect') {
-      let pts = found.map(q => ({ x:q.x / scale, y:q.y / scale })), refined = false;
-      { // 4辺を精密に当て直す（中解像度の画像で行う）
-        const s2 = Math.min(1, 1600 / Math.max(full.cols, full.rows));
-        const mid = M(new cv.Mat()); cv.resize(full, mid, new cv.Size(0, 0), s2, s2, cv.INTER_AREA);
-        const gm = M(new cv.Mat()); cv.cvtColor(mid, gm, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(gm, gm, new cv.Size(0, 0), 1.5);
-        const rq = refineQuad(gm, pts.map(p => ({ x:p.x * s2, y:p.y * s2 })));
-        if (rq) { pts = rq.map(p => ({ x:p.x / s2, y:p.y / s2 })); refined = true; }
-      }
+      let pts = found.pts; const refined = found.refined;
       { // 精密化できなかった場合のみ、検出が内側に寄りがちなので中心から1.5%広げる
         const cx = pts.reduce((u, p) => u + p.x, 0) / 4, cy = pts.reduce((u, p) => u + p.y, 0) / 4, g = refined ? 1.0 : 1.015;
         pts = pts.map(p => ({ x:Math.max(0, Math.min(full.cols - 1, cx + (p.x - cx) * g)), y:Math.max(0, Math.min(full.rows - 1, cy + (p.y - cy) * g)) }));
@@ -450,9 +482,9 @@ function processMat(full, opts) {
         const sq = new cv.Mat(side, side, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255));
         const roi = sq.roi(new cv.Rect(Math.round((side - w) / 2), Math.round((side - hh) / 2), w, hh));
         warped.copyTo(roi); roi.delete(); warped.delete();
-        return { out:sq, kind:'rect', reason:'' };
+        return { out:sq, kind:'rect', reason:'', refined };
       }
-      return { out:warped, kind:'rect', reason:'' };
+      return { out:warped, kind:'rect', reason:'', refined };
     }
 
     // 円：斜めから撮って楕円に見えていても、真円に戻して円形に切り抜く（外側は白）
@@ -540,15 +572,16 @@ async function handleCanvas(c, { url, token }) {
   state.busy++;
   let blob = null;
   try {
-    let out = c, kind = 'none', reason = '';
+    let out = c, kind = 'none', reason = '', refined = false;
     if (state.shape !== 'none') {
-      if (!state.cvReady) reason = '（OpenCV未読込のため切り抜きなし）';
+      if (!state.cvReady) await waitCV(90000);
+      if (!state.cvReady) reason = '（補正エンジンが準備できず切り抜きなし）';
       else {
         const full = cv.imread(c);
         let res = null;
         try { res = processMat(full, { shape:state.shape, ratio:state.ratio }); }
         finally { full.delete(); }
-        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; }
+        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; refined = !!res.refined; }
         else reason = res.reason;
       }
     }
@@ -568,7 +601,7 @@ async function handleCanvas(c, { url, token }) {
     blob = await toBlob(out);
     $('preview').src = URL.createObjectURL(blob); $('preview').style.display = 'block';
     await postFile(url, token, name, blob);
-    log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${reason} ${note}`.replace(/ +/g, ' ').trim(), 'ok');
+    log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${refined ? '（辺を精密化）' : ''}${reason} ${note}`.replace(/ +/g, ' ').trim(), kind === 'none' ? 'warn' : 'ok');
     if (sharp !== null && sharp < 120) log(`${name}：ピントが甘い可能性があります（撮り直し推奨）`, 'warn');
     if (state.keepRaw && kind !== 'none') {
       try { await postFile(url, token, name.replace('.jpg', '_raw.jpg'), await toBlob(c)); log(name.replace('.jpg', '_raw.jpg') + ' 保存（原本）', 'ok'); }
