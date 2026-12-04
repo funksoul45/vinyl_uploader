@@ -58,6 +58,8 @@
     <button id="optShape">形状 自動</button>
     <button id="optRatio">画角 元</button>
     <button id="optEnh" class="on">明るさ 自動</button>
+    <button id="optYahoo">ヤフオク OFF</button>
+    <button id="optMargin" style="display:none">余白 4%</button>
     <button id="optRaw">原本 保存しない</button>
     <button id="btnLib">写真から</button>
     <button id="btnSet">設定</button>
@@ -88,7 +90,7 @@
 const $ = id => document.getElementById(id);
 const video = $('video');
 const state = { code:null, seq:0, scanning:false, cvReady:false, busy:0, files:[],
-  shape:'auto', ratio:'orig', enhance:true, keepRaw:false };
+  shape:'auto', ratio:'orig', enhance:true, keepRaw:false, yahoo:false, margin:0.04 };
 const store = { get(k){ try{return localStorage.getItem(k)||''}catch(e){return ''} },
                 set(k,v){ try{localStorage.setItem(k,v)}catch(e){} } };
 function log(msg, cls) {
@@ -135,7 +137,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v10');
+log('バージョン v11');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -421,7 +423,18 @@ function findCircle(small, deep) {
   } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
-/* full: RGBA の cv.Mat。戻り値の out は呼び出し側で delete する */
+/* 画像の周辺の色（中央値）。写真の外側に余白がはみ出したときの埋め色に使う */
+function borderColor(small) {
+  const W = small.cols, H = small.rows, d = small.data, bw = Math.max(3, Math.round(Math.min(W, H) * 0.03)), ch = [[], [], []];
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+    if (x < bw || y < bw || x >= W - bw || y >= H - bw) { const i = (y * W + x) * 4; ch[0].push(d[i]); ch[1].push(d[i+1]); ch[2].push(d[i+2]); }
+  }
+  return ch.map(a => { a.sort((u, v) => u - v); return a[a.length >> 1] || 255; });
+}
+
+/* full: RGBA の cv.Mat。戻り値の out は呼び出し側で delete する
+   opts.margin：ヤフオクモード用。ジャケットの外側に、この割合（長辺比）の均一な余白を実際の背景で付ける */
+
 function processMat(full, opts) {
   const mats = [], M = (x) => { mats.push(x); return x; };
   try {
@@ -469,39 +482,52 @@ function processMat(full, opts) {
       const [tl, tr, br, bl] = orderPts(pts);
       const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
       let w = (dist(tl, tr) + dist(bl, br)) / 2, hh = (dist(tl, bl) + dist(tr, br)) / 2;
+      const mg = opts.margin || 0;
       let square = false;
       if (opts.ratio === 'square' && w / hh > 0.85 && w / hh < 1.18) { w = hh = (w + hh) / 2; square = true; } // LPジャケットなど：正方形に整える
-      const k = Math.min(1, 3200 / Math.max(w, hh)); w = Math.round(w * k); hh = Math.round(hh * k);
+      const k = Math.min(1, 3200 / (Math.max(w, hh) * (1 + 2 * mg))); w = Math.round(w * k); hh = Math.round(hh * k);
+      const m = Math.round(mg * Math.max(w, hh));
+      let ex = m, ey = m;
+      if (mg && opts.ratio === 'square' && !square) { const side = Math.max(w, hh) + 2 * m; ex = Math.round((side - w) / 2); ey = Math.round((side - hh) / 2); } // 足りない分も、実際の背景で補う
+      const OW = w + 2 * ex, OH = hh + 2 * ey;
       const src4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
-      const dst4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, hh, 0, hh]));
+      const dst4 = M(cv.matFromArray(4, 1, cv.CV_32FC2, [ex, ey, ex + w, ey, ex + w, ey + hh, ex, ey + hh]));
       const T = M(cv.getPerspectiveTransform(src4, dst4));
-      const warped = new cv.Mat();
-      cv.warpPerspective(full, warped, T, new cv.Size(w, hh), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-      if (opts.ratio === 'square' && !square && w !== hh) { // 正方形でない物は、歪めずに白い余白で正方形にする
+      let overflow = false;
+      if (mg) { // 余白が写真の外へはみ出さないか確認
+        const Ti = M(new cv.Mat()); cv.invert(T, Ti, cv.DECOMP_LU);
+        const co = M(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, OW, 0, OW, OH, 0, OH])), mp = M(new cv.Mat());
+        cv.perspectiveTransform(co, mp, Ti);
+        for (let i = 0; i < 4; i++) { const x = mp.data32F[i*2], y = mp.data32F[i*2+1]; if (x < 0 || y < 0 || x > full.cols || y > full.rows) overflow = true; }
+      }
+      const bc = borderColor(small), warped = new cv.Mat();
+      cv.warpPerspective(full, warped, T, new cv.Size(OW, OH), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, new cv.Scalar(bc[0], bc[1], bc[2], 255));
+      if (!mg && opts.ratio === 'square' && !square && w !== hh) { // 正方形でない物は、歪めずに白い余白で正方形にする
         const side = Math.max(w, hh);
         const sq = new cv.Mat(side, side, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255));
         const roi = sq.roi(new cv.Rect(Math.round((side - w) / 2), Math.round((side - hh) / 2), w, hh));
         warped.copyTo(roi); roi.delete(); warped.delete();
-        return { out:sq, kind:'rect', reason:'', refined };
+        return { out:sq, kind:'rect', reason:'', refined, overflow, pts:[tl, tr, br, bl] };
       }
-      return { out:warped, kind:'rect', reason:'', refined };
+      return { out:warped, kind:'rect', reason:'', refined, overflow, pts:[tl, tr, br, bl] };
     }
 
     // 円：斜めから撮って楕円に見えていても、真円に戻して円形に切り抜く（外側は白）
-    const cx = found.cx / scale, cy = found.cy / scale;
+    const cx = found.cx / scale, cy = found.cy / scale, mg = opts.margin || 0;
     let a = found.w / scale / 2 * 1.02, b = found.h / scale / 2 * 1.02;
-    const R = Math.round(Math.min(1600, Math.max(a, b)));
+    const R = Math.round(Math.min(1600 / (1 + 2 * mg), Math.max(a, b))), Rm = Math.round(R * (1 + 2 * mg));
     const th = found.angle * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
     const A = M(cv.matFromArray(2, 3, cv.CV_64FC1, [
-      sx * cs,  sx * sn, R - sx * (cx * cs + cy * sn),
-     -sy * sn,  sy * cs, R - sy * (-cx * sn + cy * cs) ]));
-    const warped = M(new cv.Mat());
-    cv.warpAffine(full, warped, A, new cv.Size(2 * R, 2 * R), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+      sx * cs,  sx * sn, Rm - sx * (cx * cs + cy * sn),
+     -sy * sn,  sy * cs, Rm - sy * (-cx * sn + cy * cs) ]));
+    const bc = borderColor(small), warped = M(new cv.Mat());
+    cv.warpAffine(full, warped, A, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, new cv.Scalar(bc[0], bc[1], bc[2], 255));
+    if (mg) return { out:warped.clone(), kind:'circle', reason:'', masked:false }; // ヤフオクモード：円で抜かず、周囲の実際の背景を余白として残す
     const mask = M(cv.Mat.zeros(2 * R, 2 * R, cv.CV_8UC1));
     cv.circle(mask, new cv.Point(R, R), R - 1, new cv.Scalar(255), -1);
     const out = new cv.Mat(2 * R, 2 * R, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255));
     warped.copyTo(out, mask);
-    return { out, kind:'circle', reason:'' };
+    return { out, kind:'circle', reason:'', masked:true };
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
@@ -572,16 +598,16 @@ async function handleCanvas(c, { url, token }) {
   state.busy++;
   let blob = null;
   try {
-    let out = c, kind = 'none', reason = '', refined = false;
+    let out = c, kind = 'none', reason = '', refined = false, masked = true, overflow = false;
     if (state.shape !== 'none') {
       if (!state.cvReady) await waitCV(90000);
       if (!state.cvReady) reason = '（補正エンジンが準備できず切り抜きなし）';
       else {
         const full = cv.imread(c);
         let res = null;
-        try { res = processMat(full, { shape:state.shape, ratio:state.ratio }); }
+        try { res = processMat(full, { shape:state.shape, ratio:state.ratio, margin:state.yahoo ? state.margin : 0 }); }
         finally { full.delete(); }
-        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; refined = !!res.refined; }
+        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; refined = !!res.refined; overflow = !!res.overflow; masked = res.masked !== false; }
         else reason = res.reason;
       }
     }
@@ -596,12 +622,13 @@ async function handleCanvas(c, { url, token }) {
       out = sq; kind = state.shape === 'circle' ? 'circle' : 'none'; reason += '（ガイド枠の範囲を切り出し）';
     }
     let note = '';
-    if (state.enhance) { const e = autoEnhance(out, kind === 'circle'); if (e) note = `明るさ補正 γ${e.gamma}`; }
+    if (state.enhance) { const e = autoEnhance(out, kind === 'circle' && masked); if (e) note = `明るさ補正 γ${e.gamma}`; }
     const sharp = sharpness(out);
     blob = await toBlob(out);
     $('preview').src = URL.createObjectURL(blob); $('preview').style.display = 'block';
     await postFile(url, token, name, blob);
-    log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${refined ? '（辺を精密化）' : ''}${reason} ${note}`.replace(/ +/g, ' ').trim(), kind === 'none' ? 'warn' : 'ok');
+    log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${refined ? '（辺を精密化）' : ''}${state.yahoo && kind !== 'none' ? '（余白' + Math.round(state.margin * 100) + '%）' : ''}${reason} ${note}`.replace(/ +/g, ' ').trim(), kind === 'none' ? 'warn' : 'ok');
+    if (overflow) log(`${name}：余白が写真の外へはみ出したため、一部は周囲の色で埋めました（もう少し離れて撮ると自然です）`, 'warn');
     if (sharp !== null && sharp < 120) log(`${name}：ピントが甘い可能性があります（撮り直し推奨）`, 'warn');
     if (state.keepRaw && kind !== 'none') {
       try { await postFile(url, token, name.replace('.jpg', '_raw.jpg'), await toBlob(c)); log(name.replace('.jpg', '_raw.jpg') + ' 保存（原本）', 'ok'); }
@@ -663,7 +690,10 @@ $('fileLib').onchange = () => handleFiles($('fileLib'));
 
 /* ---------- オプション（形状・画角・明るさ・原本） ---------- */
 const SHAPES = [['auto', '自動'], ['rect', '四角'], ['circle', '円'], ['none', '切抜なし']];
+const MARGINS = [0.02, 0.04, 0.06, 0.08];
 function applyOpts() {
+  $('optYahoo').textContent = 'ヤフオク ' + (state.yahoo ? 'ON' : 'OFF'); $('optYahoo').classList.toggle('on', state.yahoo);
+  $('optMargin').style.display = state.yahoo ? '' : 'none'; $('optMargin').textContent = '余白 ' + Math.round(state.margin * 100) + '%';
   $('optShape').textContent = '形状 ' + SHAPES.find(s => s[0] === state.shape)[1];
   $('optShape').classList.toggle('on', state.shape !== 'auto');
   $('optRatio').textContent = '画角 ' + (state.ratio === 'square' ? '正方形' : '元');
@@ -671,11 +701,13 @@ function applyOpts() {
   $('optEnh').textContent = '明るさ ' + (state.enhance ? '自動' : 'なし'); $('optEnh').classList.toggle('on', state.enhance);
   $('optRaw').textContent = '原本 ' + (state.keepRaw ? '保存する' : '保存しない'); $('optRaw').classList.toggle('on', state.keepRaw);
   layoutGuide();
-  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw }));
+  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw, yahoo:state.yahoo, margin:state.margin }));
 }
 $('optShape').onclick = () => { const i = SHAPES.findIndex(s => s[0] === state.shape); state.shape = SHAPES[(i + 1) % SHAPES.length][0]; applyOpts(); };
 $('optRatio').onclick = () => { state.ratio = state.ratio === 'orig' ? 'square' : 'orig'; applyOpts(); };
 $('optEnh').onclick = () => { state.enhance = !state.enhance; applyOpts(); };
+$('optYahoo').onclick = () => { state.yahoo = !state.yahoo; applyOpts(); };
+$('optMargin').onclick = () => { const i = MARGINS.indexOf(state.margin); state.margin = MARGINS[(i + 1) % MARGINS.length]; applyOpts(); };
 $('optRaw').onclick = () => { state.keepRaw = !state.keepRaw; applyOpts(); };
 try { Object.assign(state, JSON.parse(store.get('opts') || '{}')); } catch (e) {}
 applyOpts();
