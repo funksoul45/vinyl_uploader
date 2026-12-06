@@ -60,6 +60,7 @@
     <button id="optEnh" class="on">明るさ 自動</button>
     <button id="optYahoo">ヤフオク OFF</button>
     <button id="optMargin" style="display:none">余白 4%</button>
+    <button id="optLabel">ラベル向き 自動</button>
     <button id="optRaw">原本 保存しない</button>
     <button id="btnLib">写真から</button>
     <button id="btnSet">設定</button>
@@ -90,7 +91,7 @@
 const $ = id => document.getElementById(id);
 const video = $('video');
 const state = { code:null, seq:0, scanning:false, cvReady:false, busy:0, files:[],
-  shape:'auto', ratio:'orig', enhance:true, keepRaw:false, yahoo:false, margin:0.04 };
+  shape:'auto', ratio:'orig', enhance:true, keepRaw:false, yahoo:false, margin:0.04, labelRot:'auto' };
 const store = { get(k){ try{return localStorage.getItem(k)||''}catch(e){return ''} },
                 set(k,v){ try{localStorage.setItem(k,v)}catch(e){} } };
 function log(msg, cls) {
@@ -137,7 +138,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v11');
+log('バージョン v12');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -203,8 +204,8 @@ function orderPts(p) { // p: [{x,y}*4] -> 左上,右上,右下,左下
 function polyArea(P) { let a = 0; for (let i = 0; i < P.length; i++) { const j = (i + 1) % P.length; a += P[i].x * P[j].y - P[j].x * P[i].y; } return Math.abs(a) / 2; }
 
 /* 四角形がジャケットらしいか（画面の端に接していない／角がほぼ直角／極端に細長くない） */
-function looksLikeJacket(q, W, H) {
-  const m = Math.min(W, H) * 0.02;
+function looksLikeJacket(q, W, H, edgeFrac) {
+  const m = Math.min(W, H) * (edgeFrac || 0.02);
   const onEdge = q.filter(p => p.x < m || p.y < m || p.x > W - m || p.y > H - m).length;
   if (onEdge >= 1) return false;
   const P = orderPts(q), [tl, tr, br, bl] = P;
@@ -320,6 +321,73 @@ function quadCandidates(small, deep) {
   }
   return uniq;
 }
+
+/* 直線の組み合わせから四角形の候補を作る：輪郭が背景と繋がってしまう場合
+   （黒いジャケットが黒いモニターの上にある、など）でも、ほぼ水平・垂直な長い直線から外枠を探せる。
+   上・下・左・右それぞれ「画面の半分より外側」にある直線の中から選ぶので、中の文字の行に惑わされにくい */
+function lineQuadCandidates(small) {
+  const W = small.cols, H = small.rows, del = [], keep = (x) => { del.push(x); return x; };
+  try {
+    const g = keep(new cv.Mat()), e = keep(new cv.Mat());
+    cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 0);
+    cv.Canny(g, e, 25, 80);
+    const L = keep(new cv.Mat());
+    cv.HoughLinesP(e, L, 1, Math.PI / 360, 30, Math.min(W, H) * 0.12, 14);
+    const hs = [], vs = [];
+    for (let i = 0; i < L.rows; i++) {
+      const x1 = L.data32S[i*4], y1 = L.data32S[i*4+1], x2 = L.data32S[i*4+2], y2 = L.data32S[i*4+3];
+      const len = Math.hypot(x2 - x1, y2 - y1); let a = Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI;
+      if (a > 90) a -= 180; if (a < -90) a += 180;
+      if (Math.abs(a) <= 12 && x2 !== x1) hs.push({ x1, y1, x2, y2, len, a, off:y1 + (W / 2 - x1) * (y2 - y1) / (x2 - x1) });                       // 画面中央での y
+      else if (Math.abs(Math.abs(a) - 90) <= 12 && y2 !== y1) vs.push({ x1, y1, x2, y2, len, a:(a > 0 ? a - 90 : a + 90), off:x1 + (H / 2 - y1) * (x2 - x1) / (y2 - y1) }); // 画面中央での x
+    }
+    const merge = (arr, size) => { // 同一直線とみなせる線分（角度差2°以内、位置差が1.2%以内）をまとめる
+      const groups = [];
+      for (const sg of arr.sort((p, q) => q.len - p.len)) {
+        const g2 = groups.find(t => Math.abs(t.a - sg.a) < 2 && Math.abs(t.off - sg.off) < size * 0.012);
+        if (g2) { g2.pts.push([sg.x1, sg.y1], [sg.x2, sg.y2]); g2.sum += sg.len; }
+        else groups.push({ a:sg.a, off:sg.off, pts:[[sg.x1, sg.y1], [sg.x2, sg.y2]], sum:sg.len });
+      }
+      return groups.map(t => { // 点群から直線（点＋方向）を当てはめ
+        const mx = t.pts.reduce((u, p) => u + p[0], 0) / t.pts.length, my = t.pts.reduce((u, p) => u + p[1], 0) / t.pts.length;
+        let sxx = 0, sxy = 0, syy = 0; for (const p of t.pts) { sxx += (p[0] - mx) ** 2; sxy += (p[0] - mx) * (p[1] - my); syy += (p[1] - my) ** 2; }
+        const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+        return { x:mx, y:my, dx:Math.cos(th), dy:Math.sin(th), sum:t.sum, off:t.off };
+      }).sort((p, q) => q.sum - p.sum);
+    };
+    const HL = merge(hs, H), VL = merge(vs, W);
+    const top = HL.filter(l => l.off < H * 0.5).slice(0, 8), bot = HL.filter(l => l.off >= H * 0.5).slice(0, 8);
+    const lef = VL.filter(l => l.off < W * 0.5).slice(0, 8), rig = VL.filter(l => l.off >= W * 0.5).slice(0, 8);
+    const ed = keep(new cv.Mat()); cv.dilate(e, ed, keep(cv.Mat.ones(5, 5, cv.CV_8U)));
+    const cover = (q) => { // 四角形の4辺に沿って、実際にエッジがどれだけ連なっているか
+      const P = orderPts(q), fr = [];
+      for (let k = 0; k < 4; k++) {
+        const a = P[k], b = P[(k + 1) % 4]; let hit = 0, n = 0;
+        for (let i = 0; i < 60; i++) { const f = 0.06 + 0.88 * i / 59, x = Math.round(a.x + (b.x - a.x) * f), y = Math.round(a.y + (b.y - a.y) * f); n++; if (x >= 0 && y >= 0 && x < W && y < H && ed.data[y * W + x]) hit++; }
+        fr.push(hit / n);
+      }
+      return fr;
+    };
+    const meet = (l1, l2) => {
+      const det = l1.dx * (-l2.dy) - l1.dy * (-l2.dx); if (Math.abs(det) < 1e-6) return null;
+      const rx = l2.x - l1.x, ry = l2.y - l1.y, t = (rx * (-l2.dy) - ry * (-l2.dx)) / det;
+      return { x:l1.x + l1.dx * t, y:l1.y + l1.dy * t };
+    };
+    const out = [], minGap = Math.min(W, H) * 0.15;
+    for (const T of top) for (const B of bot) for (const Lf of lef) for (const R of rig) {
+      if (B.off - T.off < minGap || R.off - Lf.off < minGap) continue;
+      const q = [meet(Lf, T), meet(R, T), meet(R, B), meet(Lf, B)];
+      if (q.some(p => !p) || !looksLikeJacket(q, W, H, 0.008)) continue; // 直線ベースは、画面の端ぎりぎりのジャケットも許す
+      const qa = polyArea(orderPts(q)); if (qa < W * H * 0.06 || qa > W * H * 0.9) continue;
+      const fr = cover(q), mean = fr.reduce((u, v) => u + v, 0) / 4;
+      if (Math.min(...fr) < 0.2 || mean < 0.4) continue;
+      out.push({ quad:q, area:qa, fit:1, score:mean + 0.15 * qa / (W * H) });
+    }
+    out.sort((p, q) => q.score - p.score);
+    return out.slice(0, 40);
+  } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
 /* 単独の最良候補（輪郭に密着した、最も外側の四角形） */
 function findQuad(small, deep) {
   const c = quadCandidates(small, deep).filter(x => x.fit > 0.88 && x.fit < 1.12);
@@ -329,7 +397,7 @@ function findQuad(small, deep) {
 /* 四角形の辺を精密に当て直す：各辺の近くで「明るさが最も変わる位置」を多数拾い、
    外れ値（はみ出したレコード、擦れ、影）に強い直線当てはめ（RANSAC）で4辺を求め、交点を角にする。
    これにより、近似多角形で生じる傾き・角のずれを補正する。 */
-function refineQuad(gm, quad) {
+function refineQuad(gm, quad, near) {
   const W = gm.cols, H = gm.rows, d = gm.data;
   const px = (x, y) => { // 双一次補間
     x = Math.max(0, Math.min(W - 1.001, x)); y = Math.max(0, Math.min(H - 1.001, y));
@@ -351,8 +419,11 @@ function refineQuad(gm, quad) {
         prof.push([t, m]); if (m > bestM) bestM = m;
       }
       if (bestM > 8) { // 外側から内側へ見て、最初に十分強い変化がある位置＝物体の輪郭（影や二重線に惑わされにくい）
-        let k2 = prof.length - 1; while (k2 > 0 && prof[k2][1] < bestM * 0.55) k2--;
-        while (k2 > 0 && prof[k2 - 1][1] >= prof[k2][1]) k2--;  // その山の頂点へ
+        let k2;
+        if (near) { // 直線ベースの候補：もとの線に最も近い、十分強いエッジを採る（外側のモニター枠などに惑わされない）
+          k2 = -1; for (let q = 0; q < prof.length; q++) if (prof[q][1] >= bestM * 0.55 && (k2 < 0 || Math.abs(prof[q][0]) < Math.abs(prof[k2][0]))) k2 = q;
+        } else { k2 = prof.length - 1; while (k2 > 0 && prof[k2][1] < bestM * 0.55) k2--; }
+        while (k2 > 0 && prof[k2 - 1][1] >= prof[k2][1] && prof[k2 - 1][1] >= prof[k2][1] * 0.999) k2--;
         pts.push({ x:cx + nx * prof[k2][0], y:cy + ny * prof[k2][0] });
       }
     }
@@ -384,7 +455,7 @@ function refineQuad(gm, quad) {
   if (out.some(p => !p)) return null;
   const lim = Math.max(W, H) * 0.14; // もとの検出から大きく外れたら採用しない
   for (let i = 0; i < 4; i++) if (Math.hypot(out[i].x - P[i].x, out[i].y - P[i].y) > lim) return null;
-  return looksLikeJacket(out, W, H) ? { quad:out, minFrac:Math.min(...fracs), meanFrac:fracs.reduce((u, v) => u + v, 0) / 4 } : null;
+  return looksLikeJacket(out, W, H, 0.008) ? { quad:out, minFrac:Math.min(...fracs), meanFrac:fracs.reduce((u, v) => u + v, 0) / 4 } : null;
 }
 
 /* 円（レコードのラベルなど）を探す：円らしさの高い外形を採用し、楕円として当てはめる */
@@ -423,6 +494,33 @@ function findCircle(small, deep) {
   } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
+/* ラベル上の文字の向きを推定する：エッジを様々な角度に回転し、横線（文字行）が最も揃う角度を探す。
+   戻り値の angle は、文字行を水平にするために画像を反時計回りに回す角度（度）。strength が大きいほど確からしい */
+function estimateTextAngle(img, frac) {
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const s = 480 / Math.max(img.cols, img.rows), small = M(new cv.Mat());
+    cv.resize(img, small, new cv.Size(0, 0), s, s, cv.INTER_AREA);
+    const g = M(new cv.Mat()), e = M(new cv.Mat());
+    cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(3, 3), 0); cv.Canny(g, e, 50, 150);
+    const W = small.cols, H = small.rows, R = Math.min(W, H) / 2 * (frac || 1), ctr = new cv.Point(W / 2, H / 2);
+    const mask = M(cv.Mat.zeros(H, W, cv.CV_8UC1)); // 縁のリングと中心の穴を除き、文字のある帯だけを見る
+    cv.circle(mask, ctr, Math.round(R * 0.93), new cv.Scalar(255), -1); cv.circle(mask, ctr, Math.round(R * 0.30), new cv.Scalar(0), -1);
+    cv.bitwise_and(e, mask, e);
+    const score = (t) => {
+      const Mx = M(cv.getRotationMatrix2D(ctr, t, 1)), r = M(new cv.Mat()), rs = M(new cv.Mat());
+      cv.warpAffine(e, r, Mx, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      cv.reduce(r, rs, 1, cv.REDUCE_SUM, cv.CV_32F);
+      let sc = 0; for (let i = 0; i < rs.data32F.length; i++) sc += rs.data32F[i] * rs.data32F[i];
+      return sc;
+    };
+    let best = null, sum = 0, n = 0;
+    for (let t = -90; t < 90; t += 2) { const v = score(t); sum += v; n++; if (!best || v > best.v) best = { t, v }; }
+    let b2 = best; for (let t = best.t - 2; t <= best.t + 2; t += 0.5) { const v = score(t); if (v > b2.v) b2 = { t, v }; }
+    return { angle:b2.t, strength:b2.v / (sum / n) };
+  } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
 /* 画像の周辺の色（中央値）。写真の外側に余白がはみ出したときの埋め色に使う */
 function borderColor(small) {
   const W = small.cols, H = small.rows, d = small.data, bw = Math.max(3, Math.round(Math.min(W, H) * 0.03)), ch = [[], [], []];
@@ -443,9 +541,9 @@ function processMat(full, opts) {
     cv.resize(full, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
     const want = opts.shape;
     let kind = null, found = null;
-    let gm = null; // 中解像度のグレー画像（辺の精密化用）
+    let gm = null, lineCands = null; // 中解像度のグレー画像（辺の精密化用）／直線ベースの候補
     const tryRect = (deep) => {
-      const cs = quadCandidates(small, deep); if (!cs.length) return null;
+      const cs = quadCandidates(small, deep);
       const coarse = cs.find(x => x.fit > 0.88 && x.fit < 1.12) || null;
       if (!gm) {
         const mid = M(new cv.Mat()); gm = M(new cv.Mat());
@@ -462,6 +560,17 @@ function processMat(full, opts) {
         }
       }
       if (best) return { pts:best.pts, refined:true };
+      // 輪郭から見つからないとき：直線の組み合わせから探す（背景と同化したジャケットなど）
+      if (!lineCands) lineCands = lineQuadCandidates(small);
+      let lb = null;
+      for (const c of lineCands) {
+        const r = refineQuad(gm, c.quad.map(p => ({ x:p.x / scale * s2, y:p.y / scale * s2 })), true);
+        if (r && r.meanFrac >= 0.6 && r.minFrac >= 0.3) {
+          const sc2 = r.meanFrac + 0.1 * polyArea(orderPts(r.quad)) / (gm.cols * gm.rows);
+          if (!lb || sc2 > lb.sc) lb = { sc:sc2, pts:r.quad.map(p => ({ x:p.x / s2, y:p.y / s2 })) };
+        }
+      }
+      if (lb) return { pts:lb.pts, refined:true, viaLines:true };
       if (coarse) return { pts:coarse.quad.map(p => ({ x:p.x / scale, y:p.y / scale })), refined:false };
       return null;
     };
@@ -515,19 +624,35 @@ function processMat(full, opts) {
     // 円：斜めから撮って楕円に見えていても、真円に戻して円形に切り抜く（外側は白）
     const cx = found.cx / scale, cy = found.cy / scale, mg = opts.margin || 0;
     let a = found.w / scale / 2 * 1.02, b = found.h / scale / 2 * 1.02;
+    let th = found.angle * Math.PI / 180;
+    if (Math.max(a, b) / Math.min(a, b) < 1.06) { a = b = (a + b) / 2; th = 0; } // ほぼ真円なら楕円の向きは不定なので、回転させない（元の向きを保つ）
     const R = Math.round(Math.min(1600 / (1 + 2 * mg), Math.max(a, b))), Rm = Math.round(R * (1 + 2 * mg));
-    const th = found.angle * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
+    const cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
     const A = M(cv.matFromArray(2, 3, cv.CV_64FC1, [
       sx * cs,  sx * sn, Rm - sx * (cx * cs + cy * sn),
      -sy * sn,  sy * cs, Rm - sy * (-cx * sn + cy * cs) ]));
-    const bc = borderColor(small), warped = M(new cv.Mat());
-    cv.warpAffine(full, warped, A, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, new cv.Scalar(bc[0], bc[1], bc[2], 255));
-    if (mg) return { out:warped.clone(), kind:'circle', reason:'', masked:false }; // ヤフオクモード：円で抜かず、周囲の実際の背景を余白として残す
+    const bc = borderColor(small), warped = M(new cv.Mat()), bcs = new cv.Scalar(bc[0], bc[1], bc[2], 255);
+    cv.warpAffine(full, warped, A, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, bcs);
+    let rot = 0, A2 = A;
+    if (opts.labelRot !== 'off') { // 文字（アーティスト名・タイトル）の行が水平になるよう、ラベルを回す
+      const est = estimateTextAngle(warped, 1 / (1 + 2 * mg));
+      if (est.strength >= 1.3 || opts.labelRot === 'flip') {
+        rot = est.strength >= 1.3 ? est.angle : 0; if (opts.labelRot === 'flip') rot += 180;
+        if (Math.abs(rot) >= 0.5) { // 回転を変換行列に組み込み、元画像から一度で再サンプリング
+          const Rm2 = M(cv.getRotationMatrix2D(new cv.Point(Rm, Rm), rot, 1)), a = A.data64F, r = Rm2.data64F;
+          const comp = [r[0]*a[0] + r[1]*a[3], r[0]*a[1] + r[1]*a[4], r[0]*a[2] + r[1]*a[5] + r[2],
+                        r[3]*a[0] + r[4]*a[3], r[3]*a[1] + r[4]*a[4], r[3]*a[2] + r[4]*a[5] + r[5]];
+          A2 = M(cv.matFromArray(2, 3, cv.CV_64FC1, comp));
+          cv.warpAffine(full, warped, A2, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, bcs);
+        } else rot = 0;
+      }
+    }
+    if (mg) return { out:warped.clone(), kind:'circle', reason:'', masked:false, rot }; // ヤフオクモード：円で抜かず、周囲の実際の背景を余白として残す
     const mask = M(cv.Mat.zeros(2 * R, 2 * R, cv.CV_8UC1));
     cv.circle(mask, new cv.Point(R, R), R - 1, new cv.Scalar(255), -1);
     const out = new cv.Mat(2 * R, 2 * R, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255));
     warped.copyTo(out, mask);
-    return { out, kind:'circle', reason:'', masked:true };
+    return { out, kind:'circle', reason:'', masked:true, rot };
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
@@ -598,16 +723,16 @@ async function handleCanvas(c, { url, token }) {
   state.busy++;
   let blob = null;
   try {
-    let out = c, kind = 'none', reason = '', refined = false, masked = true, overflow = false;
+    let out = c, kind = 'none', reason = '', refined = false, masked = true, overflow = false, rot = 0;
     if (state.shape !== 'none') {
       if (!state.cvReady) await waitCV(90000);
       if (!state.cvReady) reason = '（補正エンジンが準備できず切り抜きなし）';
       else {
         const full = cv.imread(c);
         let res = null;
-        try { res = processMat(full, { shape:state.shape, ratio:state.ratio, margin:state.yahoo ? state.margin : 0 }); }
+        try { res = processMat(full, { shape:state.shape, ratio:state.ratio, margin:state.yahoo ? state.margin : 0, labelRot:state.labelRot }); }
         finally { full.delete(); }
-        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; refined = !!res.refined; overflow = !!res.overflow; masked = res.masked !== false; }
+        if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; refined = !!res.refined; overflow = !!res.overflow; masked = res.masked !== false; rot = res.rot || 0; }
         else reason = res.reason;
       }
     }
@@ -627,7 +752,7 @@ async function handleCanvas(c, { url, token }) {
     blob = await toBlob(out);
     $('preview').src = URL.createObjectURL(blob); $('preview').style.display = 'block';
     await postFile(url, token, name, blob);
-    log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${refined ? '（辺を精密化）' : ''}${state.yahoo && kind !== 'none' ? '（余白' + Math.round(state.margin * 100) + '%）' : ''}${reason} ${note}`.replace(/ +/g, ' ').trim(), kind === 'none' ? 'warn' : 'ok');
+    log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${refined ? '（辺を精密化）' : ''}${kind === 'circle' && rot ? '（文字の向きを' + Math.round(rot) + '°補正）' : ''}${state.yahoo && kind !== 'none' ? '（余白' + Math.round(state.margin * 100) + '%）' : ''}${reason} ${note}`.replace(/ +/g, ' ').trim(), kind === 'none' ? 'warn' : 'ok');
     if (overflow) log(`${name}：余白が写真の外へはみ出したため、一部は周囲の色で埋めました（もう少し離れて撮ると自然です）`, 'warn');
     if (sharp !== null && sharp < 120) log(`${name}：ピントが甘い可能性があります（撮り直し推奨）`, 'warn');
     if (state.keepRaw && kind !== 'none') {
@@ -699,13 +824,15 @@ function applyOpts() {
   $('optRatio').textContent = '画角 ' + (state.ratio === 'square' ? '正方形' : '元');
   $('optRatio').classList.toggle('on', state.ratio === 'square');
   $('optEnh').textContent = '明るさ ' + (state.enhance ? '自動' : 'なし'); $('optEnh').classList.toggle('on', state.enhance);
+  $('optLabel').textContent = 'ラベル向き ' + ({ auto:'自動', flip:'自動+180°', off:'補正なし' })[state.labelRot]; $('optLabel').classList.toggle('on', state.labelRot !== 'auto');
   $('optRaw').textContent = '原本 ' + (state.keepRaw ? '保存する' : '保存しない'); $('optRaw').classList.toggle('on', state.keepRaw);
   layoutGuide();
-  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw, yahoo:state.yahoo, margin:state.margin }));
+  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw, yahoo:state.yahoo, margin:state.margin, labelRot:state.labelRot }));
 }
 $('optShape').onclick = () => { const i = SHAPES.findIndex(s => s[0] === state.shape); state.shape = SHAPES[(i + 1) % SHAPES.length][0]; applyOpts(); };
 $('optRatio').onclick = () => { state.ratio = state.ratio === 'orig' ? 'square' : 'orig'; applyOpts(); };
 $('optEnh').onclick = () => { state.enhance = !state.enhance; applyOpts(); };
+$('optLabel').onclick = () => { const o = ['auto', 'flip', 'off']; state.labelRot = o[(o.indexOf(state.labelRot) + 1) % 3]; applyOpts(); };
 $('optYahoo').onclick = () => { state.yahoo = !state.yahoo; applyOpts(); };
 $('optMargin').onclick = () => { const i = MARGINS.indexOf(state.margin); state.margin = MARGINS[(i + 1) % MARGINS.length]; applyOpts(); };
 $('optRaw').onclick = () => { state.keepRaw = !state.keepRaw; applyOpts(); };
