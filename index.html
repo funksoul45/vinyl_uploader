@@ -138,7 +138,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v12');
+log('バージョン v13');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -458,6 +458,64 @@ function refineQuad(gm, quad, near) {
   return looksLikeJacket(out, W, H, 0.008) ? { quad:out, minFrac:Math.min(...fracs), meanFrac:fracs.reduce((u, v) => u + v, 0) / 4 } : null;
 }
 
+/* ラベル用：円の候補をハフ変換で探し、縁のエッジ点から楕円を当てはめる。
+   ラベルが写真の端で切れていても、見えている円弧から円を復元できる。中央の穴や文字には惑わされにくい */
+function ellipseFromEdges(e, cx, cy, r, W, H) {
+  const pts = [], ed = e.data, x0 = Math.max(3, Math.floor(cx - r * 1.2)), x1 = Math.min(W - 4, Math.ceil(cx + r * 1.2));
+  const y0 = Math.max(3, Math.floor(cy - r * 1.2)), y1 = Math.min(H - 4, Math.ceil(cy + r * 1.2));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    if (ed[y * W + x]) { const d = Math.hypot(x - cx, y - cy); if (Math.abs(d - r) < r * 0.16) pts.push([x, y]); }
+  }
+  if (pts.length < 40) return null;
+  const inliersOf = (el) => {
+    const a = el.size.width / 2, b = el.size.height / 2, th = el.angle * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th), out = [];
+    for (const p of pts) { const dx = p[0] - el.center.x, dy = p[1] - el.center.y, u = dx * cs + dy * sn, v = -dx * sn + dy * cs; if (Math.abs(Math.sqrt((u / a) ** 2 + (v / b) ** 2) - 1) < 0.035) out.push(p); }
+    return out;
+  };
+  const okEl = (el) => { const a = el.size.width / 2, b = el.size.height / 2; return a > r * 0.6 && a < r * 1.4 && b > r * 0.6 && b < r * 1.4 && Math.min(a, b) / Math.max(a, b) > 0.6; };
+  const fit = (list) => { const m = cv.matFromArray(list.length, 1, cv.CV_32FC2, list.flat()); try { return cv.fitEllipse(m); } finally { m.delete(); } };
+  let best = null;
+  for (let it = 0; it < 90; it++) {
+    const smp = []; for (let k = 0; k < 9; k++) smp.push(pts[(Math.random() * pts.length) | 0]);
+    let el; try { el = fit(smp); } catch (err) { continue; }
+    if (!okEl(el)) continue;
+    const inl = inliersOf(el); if (!best || inl.length > best.inl.length) best = { el, inl };
+  }
+  if (!best || best.inl.length < 30) return null;
+  let el = best.el; try { const e2 = fit(best.inl); if (okEl(e2)) el = e2; } catch (err) {}
+  const inl = inliersOf(el), a = el.size.width / 2, b = el.size.height / 2, th = el.angle * Math.PI / 180;
+  const N = 48, hit = new Array(N).fill(false); let valid = 0, covered = 0;
+  for (const p of inl) hit[((Math.atan2(p[1] - el.center.y, p[0] - el.center.x) + Math.PI) / (2 * Math.PI) * N | 0) % N] = true;
+  for (let k = 0; k < N; k++) { // その方向の縁が、写真の内側にあるものだけを数える（フレームで切れた部分は除く）
+    const ang = -Math.PI + (k + 0.5) * 2 * Math.PI / N, ux = Math.cos(ang), uy = Math.sin(ang);
+    const t = Math.atan2(uy, ux) - th, rr = 1 / Math.sqrt((Math.cos(t) / a) ** 2 + (Math.sin(t) / b) ** 2);
+    const bx = el.center.x + ux * rr, by = el.center.y + uy * rr;
+    if (bx > 4 && by > 4 && bx < W - 5 && by < H - 5) { valid++; if (hit[k]) covered++; }
+  }
+  return { cx:el.center.x, cy:el.center.y, w:el.size.width, h:el.size.height, angle:el.angle, cover:covered / Math.max(1, valid), valid:valid / N };
+}
+function findCircleHough(small) {
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const s = Math.min(1, 560 / Math.max(small.cols, small.rows)), w = M(new cv.Mat());
+    cv.resize(small, w, new cv.Size(0, 0), s, s, cv.INTER_AREA);
+    const W = w.cols, H = w.rows, mn = Math.min(W, H), g = M(new cv.Mat()), e = M(new cv.Mat());
+    cv.cvtColor(w, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 1.5); cv.Canny(g, e, 60, 150);
+    let cs = null;
+    for (const p2 of [50, 32]) {
+      const c = M(new cv.Mat());
+      cv.HoughCircles(g, c, cv.HOUGH_GRADIENT, 1.2, mn / 6, 120, p2, Math.round(mn * 0.15), Math.round(Math.max(W, H) * 0.56));
+      if (c.cols > 0) { cs = c; break; }
+    }
+    if (!cs) return null;
+    for (let i = 0; i < Math.min(6, cs.cols); i++) { // 票数の多い順に、縁の裏付けがあるものを採用
+      const f = ellipseFromEdges(e, cs.data32F[i*3], cs.data32F[i*3+1], cs.data32F[i*3+2], W, H);
+      if (f && f.cover >= 0.6 && f.valid >= 0.35) return { cx:f.cx / s, cy:f.cy / s, w:f.w / s, h:f.h / s, angle:f.angle, cover:f.cover, valid:f.valid };
+    }
+    return null;
+  } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
 /* 円（レコードのラベルなど）を探す：円らしさの高い外形を採用し、楕円として当てはめる */
 function findCircle(small, deep) {
   const W = small.cols, H = small.rows, total = W * H;
@@ -465,7 +523,7 @@ function findCircle(small, deep) {
   try {
     const bins = makeBins(small, keep, deep);
     let best = null, bestA = 0;
-    const m = Math.min(W, H) * 0.015;
+    const m = Math.min(W, H) * 0.003;
     for (const b of bins) {
       const cs = keep(new cv.MatVector()), h = keep(new cv.Mat());
       cv.findContours(b, cs, h, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
@@ -574,10 +632,19 @@ function processMat(full, opts) {
       if (coarse) return { pts:coarse.quad.map(p => ({ x:p.x / scale, y:p.y / scale })), refined:false };
       return null;
     };
+    let circ = null;
+    if (want === 'circle' || want === 'auto') { try { circ = findCircleHough(small); } catch (err) { console.error(err); } } // 円（ハフ変換）：端で切れたラベルにも強い
+    // 円を明示したときは、端で切れていても採用。自動のときは、ほぼ全体が写っていて縁がしっかり連なる円だけを採用（ジャケットの大きな弧を円と誤認しないため）
+    const circUse = want === 'circle' ? circ : (circ && circ.valid >= 0.75 && circ.cover >= 0.8 ? circ : null);
     for (const deep of [false, true]) { // まず通常の方法、見つからなければ GrabCut も併用
       if (want === 'auto' || want === 'rect') { const r = tryRect(deep); if (r) { kind = 'rect'; found = r; } }
-      if (!kind && (want === 'auto' || want === 'circle')) { const c = findCircle(small, deep); if (c) { kind = 'circle'; found = c; } }
+      if (want === 'circle' && circUse) { kind = 'circle'; found = circUse; }
+      if (!kind && (want === 'auto' || want === 'circle')) { const c = circUse || findCircle(small, deep); if (c) { kind = 'circle'; found = c; } }
       if (kind) break;
+    }
+    if (kind === 'rect' && want === 'auto' && circUse) { // 四角より大きく円が取れるなら、ラベルなど円形の物と判断（ジャケット内の円形デザインは四角の内側なので影響しない）
+      const qa = polyArea(orderPts(found.pts.map(p => ({ x:p.x * scale, y:p.y * scale })))), ca = Math.PI * circ.w * circ.h / 4;
+      if (ca > qa * 0.9) { kind = 'circle'; found = circUse; }
     }
     if (!kind) return { out:null, kind:'none',
       reason: want === 'circle' ? '（円を検出できず原画像）' : want === 'rect' ? '（枠を検出できず原画像）' : '（枠も円も検出できず原画像）' };
