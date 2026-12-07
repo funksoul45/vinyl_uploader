@@ -60,6 +60,7 @@
     <button id="optEnh" class="on">明るさ 自動</button>
     <button id="optYahoo">ヤフオク OFF</button>
     <button id="optMargin" style="display:none">余白 4%</button>
+    <button id="optMask">円の外側 元のまま</button>
     <button id="optLabel">ラベル向き 自動</button>
     <button id="optRaw">原本 保存しない</button>
     <button id="btnLib">写真から</button>
@@ -91,7 +92,7 @@
 const $ = id => document.getElementById(id);
 const video = $('video');
 const state = { code:null, seq:0, scanning:false, cvReady:false, busy:0, files:[],
-  shape:'auto', ratio:'orig', enhance:true, keepRaw:false, yahoo:false, margin:0.04, labelRot:'auto' };
+  shape:'auto', ratio:'orig', enhance:true, keepRaw:false, yahoo:false, margin:0.04, labelRot:'auto', circleMask:false };
 const store = { get(k){ try{return localStorage.getItem(k)||''}catch(e){return ''} },
                 set(k,v){ try{localStorage.setItem(k,v)}catch(e){} } };
 function log(msg, cls) {
@@ -138,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v13');
+log('バージョン v14');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -516,6 +517,41 @@ function findCircleHough(small) {
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
+/* 円の中心付近に、同心の小さな円（レコードの中心穴）があるか。レコードのラベルかどうかの判断に使う */
+function circleHasHole(small, f) {
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const s = Math.min(1, 560 / Math.max(small.cols, small.rows)), w = M(new cv.Mat());
+    cv.resize(small, w, new cv.Size(0, 0), s, s, cv.INTER_AREA);
+    const W = w.cols, H = w.rows, g = M(new cv.Mat()), e = M(new cv.Mat());
+    cv.cvtColor(w, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 1.5); cv.Canny(g, e, 50, 140);
+    const cx = f.cx * s, cy = f.cy * s, R = (f.w + f.h) / 4 * s, c = M(new cv.Mat());
+    cv.HoughCircles(g, c, cv.HOUGH_GRADIENT, 1.2, Math.max(4, R / 8), 110, 24, Math.max(5, Math.round(R * 0.05)), Math.round(R * 0.5));
+    for (let i = 0; i < Math.min(10, c.cols); i++) {
+      const x = c.data32F[i*3], y = c.data32F[i*3+1], r = c.data32F[i*3+2];
+      if (Math.hypot(x - cx, y - cy) > R * 0.15) continue; // 同心であること
+      const el = ellipseFromEdges(e, x, y, r, W, H);
+      if (!el || el.cover < 0.6 || el.valid < 0.7) continue;
+      // 本物の穴の内側は、紙・フェルト・プラスチックなどで、エッジが少ない（写真や絵柄の円とは違う）
+      let inE = 0, inN = 0, ringE = 0, ringN = 0;
+      for (let yy = Math.max(0, Math.floor(cy - R)); yy < Math.min(H, Math.ceil(cy + R)); yy++) for (let xx = Math.max(0, Math.floor(cx - R)); xx < Math.min(W, Math.ceil(cx + R)); xx++) {
+        const d = Math.hypot(xx - x, yy - y), dc = Math.hypot(xx - cx, yy - cy), v = e.data[yy * W + xx] ? 1 : 0;
+        if (d < r * 0.85) { inE += v; inN++; } else if (d > r * 1.15 && dc < R * 0.93) { ringE += v; ringN++; }
+      }
+      const din = inE / Math.max(1, inN), dring = ringE / Math.max(1, ringN);
+      if (din <= 0.07 && din <= dring * 0.8) return true;
+    }
+    return false;
+  } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+function pointInPoly(x, y, P) {
+  let inside = false;
+  for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+    if ((P[i].y > y) !== (P[j].y > y) && x < (P[j].x - P[i].x) * (y - P[i].y) / (P[j].y - P[i].y) + P[i].x) inside = !inside;
+  }
+  return inside;
+}
+
 /* 円（レコードのラベルなど）を探す：円らしさの高い外形を採用し、楕円として当てはめる */
 function findCircle(small, deep) {
   const W = small.cols, H = small.rows, total = W * H;
@@ -552,8 +588,10 @@ function findCircle(small, deep) {
   } finally { del.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
-/* ラベル上の文字の向きを推定する：エッジを様々な角度に回転し、横線（文字行）が最も揃う角度を探す。
-   戻り値の angle は、文字行を水平にするために画像を反時計回りに回す角度（度）。strength が大きいほど確からしい */
+/* ラベル上の文字の向きを推定する。
+   ① エッジを様々な角度に回し、横線が最も揃う角度の候補を挙げる（縦向きの候補も含める）
+   ② 各候補で「文字行らしい細長い塊」の量を比べ、文字行が最も多く現れる向きを採用する（横向きと縦向きの取り違えを防ぐ）
+   戻り値の angle は、文字行を水平にするために画像を反時計回りに回す角度（度）。strength が0なら、文字が見つからない */
 function estimateTextAngle(img, frac) {
   const mats = [], M = x => { mats.push(x); return x; };
   try {
@@ -565,17 +603,34 @@ function estimateTextAngle(img, frac) {
     const mask = M(cv.Mat.zeros(H, W, cv.CV_8UC1)); // 縁のリングと中心の穴を除き、文字のある帯だけを見る
     cv.circle(mask, ctr, Math.round(R * 0.93), new cv.Scalar(255), -1); cv.circle(mask, ctr, Math.round(R * 0.30), new cv.Scalar(0), -1);
     cv.bitwise_and(e, mask, e);
-    const score = (t) => {
-      const Mx = M(cv.getRotationMatrix2D(ctr, t, 1)), r = M(new cv.Mat()), rs = M(new cv.Mat());
-      cv.warpAffine(e, r, Mx, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
-      cv.reduce(r, rs, 1, cv.REDUCE_SUM, cv.CV_32F);
+    const rot = (t) => { const Mx = M(cv.getRotationMatrix2D(ctr, t, 1)), r = M(new cv.Mat()); cv.warpAffine(e, r, Mx, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0)); return r; };
+    const proj = (t) => {
+      const r = rot(t), rs = M(new cv.Mat()); cv.reduce(r, rs, 1, cv.REDUCE_SUM, cv.CV_32F);
       let sc = 0; for (let i = 0; i < rs.data32F.length; i++) sc += rs.data32F[i] * rs.data32F[i];
       return sc;
     };
-    let best = null, sum = 0, n = 0;
-    for (let t = -90; t < 90; t += 2) { const v = score(t); sum += v; n++; if (!best || v > best.v) best = { t, v }; }
-    let b2 = best; for (let t = best.t - 2; t <= best.t + 2; t += 0.5) { const v = score(t); if (v > b2.v) b2 = { t, v }; }
-    return { angle:b2.t, strength:b2.v / (sum / n) };
+    const tab = []; let sum = 0;
+    for (let t = -90; t < 90; t += 2) { const v = proj(t); tab.push([t, v]); sum += v; }
+    const mean = sum / tab.length, n = tab.length, peaks = [];
+    for (let i = 0; i < n; i++) { const p = tab[(i + n - 1) % n][1], c = tab[i][1], q = tab[(i + 1) % n][1]; if (c >= p && c >= q) peaks.push(tab[i]); }
+    peaks.sort((a, b) => b[1] - a[1]);
+    const far = (list, t) => list.every(c => { let d = Math.abs(c - t); d = Math.min(d, 180 - d); return d > 8; });
+    const cand = [];
+    for (const p of peaks) { if (cand.length >= 4) break; if (far(cand, p[0])) cand.push(p[0]); }
+    for (const c of [...cand]) { let t2 = c + 90; if (t2 >= 90) t2 -= 180; if (far(cand, t2)) cand.push(t2); } // 直交する向きも候補に
+    const lineScore = (t) => { // 横に長い細い塊（＝文字行）の量
+      const r = rot(t), k = M(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(Math.max(9, Math.round(W * 0.05)), 1))), c = M(new cv.Mat());
+      cv.morphologyEx(r, c, cv.MORPH_CLOSE, k);
+      const cs = M(new cv.MatVector()), h = M(new cv.Mat()); cv.findContours(c, cs, h, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+      let tot = 0;
+      for (let i = 0; i < cs.size(); i++) { const ct = cs.get(i), bb = cv.boundingRect(ct); if (bb.width / Math.max(1, bb.height) >= 4 && bb.height <= H * 0.1 && bb.width >= W * 0.08) tot += bb.width; ct.delete(); }
+      return tot;
+    };
+    const res = cand.map(t => ({ t, line:lineScore(t) })).sort((a, b) => b.line - a.line), best = res[0];
+    if (!best || best.line <= 0) return { angle:0, strength:0 };
+    let b2 = { t:best.t, v:proj(best.t) };
+    for (let t = best.t - 3; t <= best.t + 3; t += 0.5) { const v = proj(t); if (v > b2.v) b2 = { t, v }; }
+    return { angle:b2.t, strength:b2.v / mean };
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
@@ -635,16 +690,22 @@ function processMat(full, opts) {
     let circ = null;
     if (want === 'circle' || want === 'auto') { try { circ = findCircleHough(small); } catch (err) { console.error(err); } } // 円（ハフ変換）：端で切れたラベルにも強い
     // 円を明示したときは、端で切れていても採用。自動のときは、ほぼ全体が写っていて縁がしっかり連なる円だけを採用（ジャケットの大きな弧を円と誤認しないため）
-    const circUse = want === 'circle' ? circ : (circ && circ.valid >= 0.75 && circ.cover >= 0.8 ? circ : null);
+    const circUse = want === 'circle' ? circ : (circ && circ.valid >= 0.75 && circ.cover >= 0.7 ? circ : null);
     for (const deep of [false, true]) { // まず通常の方法、見つからなければ GrabCut も併用
       if (want === 'auto' || want === 'rect') { const r = tryRect(deep); if (r) { kind = 'rect'; found = r; } }
       if (want === 'circle' && circUse) { kind = 'circle'; found = circUse; }
       if (!kind && (want === 'auto' || want === 'circle')) { const c = circUse || findCircle(small, deep); if (c) { kind = 'circle'; found = c; } }
       if (kind) break;
     }
-    if (kind === 'rect' && want === 'auto' && circUse) { // 四角より大きく円が取れるなら、ラベルなど円形の物と判断（ジャケット内の円形デザインは四角の内側なので影響しない）
-      const qa = polyArea(orderPts(found.pts.map(p => ({ x:p.x * scale, y:p.y * scale })))), ca = Math.PI * circ.w * circ.h / 4;
-      if (ca > qa * 0.9) { kind = 'circle'; found = circUse; }
+    if (kind === 'rect' && want === 'auto' && circUse) {
+      // 四角と円の両方が見つかったとき、どちらが「撮りたい物」か。
+      //  ・円が四角より大きい／円の中心が四角の外 → 円（四角は画面の枠や背景を拾っただけ）
+      //  ・円が四角の内側にあっても、中心に同心の穴があり、ある程度の大きさなら、レコードのラベル → 円
+      //  ・それ以外（ジャケット内の円形デザインなど）→ 四角
+      const rp = found.pts.map(p => ({ x:p.x * scale, y:p.y * scale })), qa = polyArea(orderPts(rp)), ca = Math.PI * circUse.w * circUse.h / 4;
+      let useCircle = ca > qa * 0.9 || !pointInPoly(circUse.cx, circUse.cy, rp);
+      if (!useCircle && ca > qa * 0.12) { try { useCircle = circleHasHole(small, circUse); } catch (err) { console.error(err); } }
+      if (useCircle) { kind = 'circle'; found = circUse; }
     }
     if (!kind) return { out:null, kind:'none',
       reason: want === 'circle' ? '（円を検出できず原画像）' : want === 'rect' ? '（枠を検出できず原画像）' : '（枠も円も検出できず原画像）' };
@@ -689,22 +750,23 @@ function processMat(full, opts) {
     }
 
     // 円：斜めから撮って楕円に見えていても、真円に戻して円形に切り抜く（外側は白）
-    const cx = found.cx / scale, cy = found.cy / scale, mg = opts.margin || 0;
+    const cx = found.cx / scale, cy = found.cy / scale, mg = opts.margin || (opts.circleMask ? 0 : 0.03); // 既定は円の外側も元の写真のまま残す（少し余白つき）
     let a = found.w / scale / 2 * 1.02, b = found.h / scale / 2 * 1.02;
     let th = found.angle * Math.PI / 180;
     if (Math.max(a, b) / Math.min(a, b) < 1.06) { a = b = (a + b) / 2; th = 0; } // ほぼ真円なら楕円の向きは不定なので、回転させない（元の向きを保つ）
     const R = Math.round(Math.min(1600 / (1 + 2 * mg), Math.max(a, b))), Rm = Math.round(R * (1 + 2 * mg));
     const cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
-    const A = M(cv.matFromArray(2, 3, cv.CV_64FC1, [
-      sx * cs,  sx * sn, Rm - sx * (cx * cs + cy * sn),
-     -sy * sn,  sy * cs, Rm - sy * (-cx * sn + cy * cs) ]));
+    // 楕円の長軸・短軸の方向にだけ伸縮して真円に戻す（全体の向きは変えない：元の写真の向きを保つ）
+    const la = sx * cs, lb = sx * sn, lc = -sy * sn, ld = sy * cs;
+    const B00 = cs * la - sn * lc, B01 = cs * lb - sn * ld, B10 = sn * la + cs * lc, B11 = sn * lb + cs * ld;
+    const A = M(cv.matFromArray(2, 3, cv.CV_64FC1, [ B00, B01, Rm - (B00 * cx + B01 * cy), B10, B11, Rm - (B10 * cx + B11 * cy) ]));
     const bc = borderColor(small), warped = M(new cv.Mat()), bcs = new cv.Scalar(bc[0], bc[1], bc[2], 255);
     cv.warpAffine(full, warped, A, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, bcs);
     let rot = 0, A2 = A;
     if (opts.labelRot !== 'off') { // 文字（アーティスト名・タイトル）の行が水平になるよう、ラベルを回す
       const est = estimateTextAngle(warped, 1 / (1 + 2 * mg));
-      if (est.strength >= 1.3 || opts.labelRot === 'flip') {
-        rot = est.strength >= 1.3 ? est.angle : 0; if (opts.labelRot === 'flip') rot += 180;
+      if (est.strength >= 1.15 || opts.labelRot === 'flip') {
+        rot = est.strength >= 1.15 ? est.angle : 0; if (opts.labelRot === 'flip') rot += 180;
         if (Math.abs(rot) >= 0.5) { // 回転を変換行列に組み込み、元画像から一度で再サンプリング
           const Rm2 = M(cv.getRotationMatrix2D(new cv.Point(Rm, Rm), rot, 1)), a = A.data64F, r = Rm2.data64F;
           const comp = [r[0]*a[0] + r[1]*a[3], r[0]*a[1] + r[1]*a[4], r[0]*a[2] + r[1]*a[5] + r[2],
@@ -797,7 +859,7 @@ async function handleCanvas(c, { url, token }) {
       else {
         const full = cv.imread(c);
         let res = null;
-        try { res = processMat(full, { shape:state.shape, ratio:state.ratio, margin:state.yahoo ? state.margin : 0, labelRot:state.labelRot }); }
+        try { res = processMat(full, { shape:state.shape, ratio:state.ratio, margin:state.yahoo ? state.margin : 0, labelRot:state.labelRot, circleMask:state.circleMask }); }
         finally { full.delete(); }
         if (res.out) { out = document.createElement('canvas'); cv.imshow(out, res.out); res.out.delete(); kind = res.kind; refined = !!res.refined; overflow = !!res.overflow; masked = res.masked !== false; rot = res.rot || 0; }
         else reason = res.reason;
@@ -891,14 +953,16 @@ function applyOpts() {
   $('optRatio').textContent = '画角 ' + (state.ratio === 'square' ? '正方形' : '元');
   $('optRatio').classList.toggle('on', state.ratio === 'square');
   $('optEnh').textContent = '明るさ ' + (state.enhance ? '自動' : 'なし'); $('optEnh').classList.toggle('on', state.enhance);
+  $('optMask').textContent = '円の外側 ' + (state.circleMask ? '白抜き' : '元のまま'); $('optMask').classList.toggle('on', state.circleMask);
   $('optLabel').textContent = 'ラベル向き ' + ({ auto:'自動', flip:'自動+180°', off:'補正なし' })[state.labelRot]; $('optLabel').classList.toggle('on', state.labelRot !== 'auto');
   $('optRaw').textContent = '原本 ' + (state.keepRaw ? '保存する' : '保存しない'); $('optRaw').classList.toggle('on', state.keepRaw);
   layoutGuide();
-  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw, yahoo:state.yahoo, margin:state.margin, labelRot:state.labelRot }));
+  store.set('opts', JSON.stringify({ shape:state.shape, ratio:state.ratio, enhance:state.enhance, keepRaw:state.keepRaw, yahoo:state.yahoo, margin:state.margin, labelRot:state.labelRot, circleMask:state.circleMask }));
 }
 $('optShape').onclick = () => { const i = SHAPES.findIndex(s => s[0] === state.shape); state.shape = SHAPES[(i + 1) % SHAPES.length][0]; applyOpts(); };
 $('optRatio').onclick = () => { state.ratio = state.ratio === 'orig' ? 'square' : 'orig'; applyOpts(); };
 $('optEnh').onclick = () => { state.enhance = !state.enhance; applyOpts(); };
+$('optMask').onclick = () => { state.circleMask = !state.circleMask; applyOpts(); };
 $('optLabel').onclick = () => { const o = ['auto', 'flip', 'off']; state.labelRot = o[(o.indexOf(state.labelRot) + 1) % 3]; applyOpts(); };
 $('optYahoo').onclick = () => { state.yahoo = !state.yahoo; applyOpts(); };
 $('optMargin').onclick = () => { const i = MARGINS.indexOf(state.margin); state.margin = MARGINS[(i + 1) % MARGINS.length]; applyOpts(); };
