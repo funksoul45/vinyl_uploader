@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v14');
+log('バージョン v17');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -321,6 +321,61 @@ function quadCandidates(small, deep) {
     if (uniq.length >= 12) break;
   }
   return uniq;
+}
+
+/* 外枠の外側に、背景と同じ色の細い帯（モニターの縁、棚の板など）を含んでしまった辺を、内側へ詰める。
+   「辺のすぐ内側が、他の辺の外側の背景色に近く、そのまま内側へ進むと背景色でなくなる位置が、辺全体でほぼ一定」のときだけ働く */
+function trimBackgroundBands(mid, quad) {
+  const W = mid.cols, H = mid.rows, d = mid.data;
+  const col = (x, y) => { const xx = Math.max(0, Math.min(W - 1, Math.round(x))), yy = Math.max(0, Math.min(H - 1, Math.round(y))), i = (yy * W + xx) * 4; return [d[i], d[i+1], d[i+2]]; };
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const med = (arr) => { const a = arr.slice().sort((u, v) => u - v); return a[a.length >> 1]; };
+  const P = orderPts(quad), N = 40, sides = [];
+  for (let k = 0; k < 4; k++) {
+    const a = P[k], b = P[(k + 1) % 4], dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+    sides.push({ a, b, dx, dy, len, ux:dx / len, uy:dy / len, nx:dy / len, ny:-dx / len });
+  }
+  const outside = sides.map(sd => { // 各辺のすぐ外側の色（中央値）
+    const cs = [[], [], []];
+    for (let i = 0; i < N; i++) {
+      const f = 0.1 + 0.8 * i / (N - 1), x = sd.a.x + sd.dx * f, y = sd.a.y + sd.dy * f, off = sd.len * 0.02;
+      const ox = x + sd.nx * off, oy = y + sd.ny * off; if (ox < 2 || oy < 2 || ox > W - 3 || oy > H - 3) continue;
+      const c = col(ox, oy); cs[0].push(c[0]); cs[1].push(c[1]); cs[2].push(c[2]);
+    }
+    return cs[0].length >= N / 2 ? [med(cs[0]), med(cs[1]), med(cs[2])] : null;
+  });
+  const lines = []; let changed = false;
+  for (let k = 0; k < 4; k++) {
+    const sd = sides[k], bgs = outside.filter(c => c), keepLine = { x:sd.a.x, y:sd.a.y, dx:sd.ux, dy:sd.uy };
+    if (!bgs.length) { lines.push(keepLine); continue; }
+    const maxD = Math.max(8, sd.len * 0.12), depths = [], pts = [];
+    for (let i = 0; i < N; i++) {
+      const f = 0.1 + 0.8 * i / (N - 1), x = sd.a.x + sd.dx * f, y = sd.a.y + sd.dy * f;
+      let t0 = null; // 辺のすぐ内側（境目のにじみを避け、最大16px内側まで）に、背景色に近い色があるか。なければ帯はない
+      for (let t = 2; t <= Math.min(16, maxD); t++) { const c0 = col(x - sd.nx * t, y - sd.ny * t); if (Math.min(...bgs.map(g => dist(c0, g))) <= 45) { t0 = t; break; } }
+      if (t0 === null) continue;
+      let run = 0, dep = null;
+      for (let t = t0 + 1; t <= maxD; t++) {                                  // 内側へ進み、背景色でなくなる位置を探す
+        const c = col(x - sd.nx * t, y - sd.ny * t);
+        if (Math.min(...bgs.map(g => dist(c, g))) > 70) { run++; if (run >= 4) { dep = t - 3; break; } } else run = 0;
+      }
+      if (dep !== null) { depths.push(dep); pts.push([x - sd.nx * dep, y - sd.ny * dep]); }
+    }
+    if (depths.length < N * 0.6) { lines.push(keepLine); continue; }
+    const dm = med(depths), mad = med(depths.map(v => Math.abs(v - dm)));
+    if (dm < Math.max(6, sd.len * 0.012) || mad > sd.len * 0.012 + 2) { lines.push(keepLine); continue; } // 帯が細すぎる／深さがばらつく（絵柄の暗い部分など）は対象外
+    const use = pts.filter((p, i) => Math.abs(depths[i] - dm) <= mad * 3 + 2);
+    const mx = use.reduce((u, p) => u + p[0], 0) / use.length, my = use.reduce((u, p) => u + p[1], 0) / use.length;
+    lines.push({ x:mx, y:my, dx:sd.ux, dy:sd.uy }); changed = true;       // 向きは元の辺のまま、位置だけ内側へ
+  }
+  if (!changed) return quad;
+  const meet = (l1, l2) => {
+    const det = l1.dx * (-l2.dy) - l1.dy * (-l2.dx); if (Math.abs(det) < 1e-6) return null;
+    const rx = l2.x - l1.x, ry = l2.y - l1.y, t = (rx * (-l2.dy) - ry * (-l2.dx)) / det;
+    return { x:l1.x + l1.dx * t, y:l1.y + l1.dy * t };
+  };
+  const out = [meet(lines[3], lines[0]), meet(lines[0], lines[1]), meet(lines[1], lines[2]), meet(lines[2], lines[3])];
+  return out.some(p => !p) ? quad : out;
 }
 
 /* 直線の組み合わせから四角形の候補を作る：輪郭が背景と繋がってしまう場合
@@ -654,36 +709,44 @@ function processMat(full, opts) {
     cv.resize(full, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
     const want = opts.shape;
     let kind = null, found = null;
-    let gm = null, lineCands = null; // 中解像度のグレー画像（辺の精密化用）／直線ベースの候補
+    let gm = null, mid = null, lineCands = null; // 中解像度のカラー／グレー画像（辺の精密化・帯の除去用）／直線ベースの候補
     const tryRect = (deep) => {
       const cs = quadCandidates(small, deep);
       const coarse = cs.find(x => x.fit > 0.88 && x.fit < 1.12) || null;
       if (!gm) {
-        const mid = M(new cv.Mat()); gm = M(new cv.Mat());
+        mid = M(new cv.Mat()); gm = M(new cv.Mat());
         cv.resize(full, mid, new cv.Size(0, 0), s2, s2, cv.INTER_AREA);
         cv.cvtColor(mid, gm, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(gm, gm, new cv.Size(0, 0), 1.5);
       }
-      let best = null;
-      for (const c of cs.slice(0, 10)) { // 候補ごとに4辺を当て直し、辺がしっかり見つかった最も外側のものを採用
+      // 候補を1つの集合にまとめる：輪郭由来＋直線由来、それぞれ4辺を当て直し、背景色の帯を詰めたもの
+      const pool = [];
+      const addCand = (rq) => {
+        const tq = trimBackgroundBands(mid, rq), P2 = orderPts(tq), len2 = (u, v) => Math.hypot(u.x - v.x, u.y - v.y);
+        const w2 = (len2(P2[0], P2[1]) + len2(P2[3], P2[2])) / 2, h2 = (len2(P2[0], P2[3]) + len2(P2[1], P2[2])) / 2;
+        pool.push({ area:polyArea(P2), aspect:w2 / Math.max(1, h2), pts:tq.map(p => ({ x:p.x / s2, y:p.y / s2 })) });
+      };
+      for (const c of cs.slice(0, 10)) { // 輪郭由来
         if (coarse && (c.area < coarse.area * 0.75 || c.area > coarse.area * 1.4)) continue;
         const r = refineQuad(gm, c.quad.map(p => ({ x:p.x / scale * s2, y:p.y / scale * s2 })));
-        if (r && r.meanFrac >= 0.6 && r.minFrac >= 0.4) {
-          const ar = polyArea(orderPts(r.quad));
-          if (!best || ar > best.area) best = { area:ar, pts:r.quad.map(p => ({ x:p.x / s2, y:p.y / s2 })) };
-        }
+        if (r && r.meanFrac >= 0.6 && r.minFrac >= 0.4) addCand(r.quad);
       }
-      if (best) return { pts:best.pts, refined:true };
-      // 輪郭から見つからないとき：直線の組み合わせから探す（背景と同化したジャケットなど）
-      if (!lineCands) lineCands = lineQuadCandidates(small);
-      let lb = null;
-      for (const c of lineCands) {
-        const r = refineQuad(gm, c.quad.map(p => ({ x:p.x / scale * s2, y:p.y / scale * s2 })), true);
-        if (r && r.meanFrac >= 0.6 && r.minFrac >= 0.3) {
-          const sc2 = r.meanFrac + 0.1 * polyArea(orderPts(r.quad)) / (gm.cols * gm.rows);
-          if (!lb || sc2 > lb.sc) lb = { sc:sc2, pts:r.quad.map(p => ({ x:p.x / s2, y:p.y / s2 })) };
-        }
+      if (!lineCands) lineCands = lineQuadCandidates(small); // 直線由来：絵柄の内枠だけが輪郭として見つかる場合に、外枠を拾うため
+      for (const c of lineCands) for (const near of [true, false]) { // もとの線に近いエッジ／最も外側のエッジ、の両方
+        const r = refineQuad(gm, c.quad.map(p => ({ x:p.x / scale * s2, y:p.y / scale * s2 })), near);
+        if (r && r.meanFrac >= 0.6 && r.minFrac >= 0.3) addCand(r.quad);
       }
-      if (lb) return { pts:lb.pts, refined:true, viaLines:true };
+      if (pool.length) {
+        // 選び方：基本は最も外側（面積が最大）。ただしLP・7インチなどのジャケットはほぼ正方形なので、
+        // 正方形に近い候補（縦横比が±5%以内）で十分大きいもの（最大の40%以上）があれば、その中から選ぶ
+        // （背景の細い帯や、天井の照明などを含んだ縦長・横長の候補を避けるため）
+        const top = pool.reduce((u, v) => (v.area > u.area ? v : u)), maxA = top.area;
+        // 最大の候補が極端な縦長・横長（8cmシングルなど）なら、この優先は使わない
+        const sq = (top.aspect > 0.68 && top.aspect < 1.47) ? pool.filter(c => Math.abs(Math.log(c.aspect)) < 0.05 && c.area >= maxA * 0.4) : [];
+        const from = sq.length ? sq : pool;
+        const sc = (c) => c.area * (sq.length ? 1 - 2 * Math.abs(Math.log(c.aspect)) : 1); // 正方形に近いほど加点（外側に1〜2%はみ出した候補より、ぴったりの候補を選ぶ）
+        const best = from.reduce((u, v) => (sc(v) > sc(u) ? v : u));
+        return { pts:best.pts, refined:true, viaLines:!cs.length };
+      }
       if (coarse) return { pts:coarse.quad.map(p => ({ x:p.x / scale, y:p.y / scale })), refined:false };
       return null;
     };
