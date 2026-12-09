@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v17');
+log('バージョン v18');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -947,7 +947,7 @@ async function handleCanvas(c, { url, token }) {
     log(`${name} 保存 ${out.width}×${out.height} ${KIND[kind]}${refined ? '（辺を精密化）' : ''}${kind === 'circle' && rot ? '（文字の向きを' + Math.round(rot) + '°補正）' : ''}${state.yahoo && kind !== 'none' ? '（余白' + Math.round(state.margin * 100) + '%）' : ''}${reason} ${note}`.replace(/ +/g, ' ').trim(), kind === 'none' ? 'warn' : 'ok');
     if (overflow) log(`${name}：余白が写真の外へはみ出したため、一部は周囲の色で埋めました（もう少し離れて撮ると自然です）`, 'warn');
     if (sharp !== null && sharp < 120) log(`${name}：ピントが甘い可能性があります（撮り直し推奨）`, 'warn');
-    if (state.keepRaw && kind !== 'none') {
+    if (state.keepRaw) { // 切り抜けなかった場合も、撮影した元の画像を残す（原因調査のため）
       try { await postFile(url, token, name.replace('.jpg', '_raw.jpg'), await toBlob(c)); log(name.replace('.jpg', '_raw.jpg') + ' 保存（原本）', 'ok'); }
       catch (e2) { log('原本の保存に失敗: ' + e2.message, 'ng'); }
     }
