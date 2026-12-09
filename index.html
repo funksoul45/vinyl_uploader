@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v19');
+log('バージョン v20');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -769,7 +769,7 @@ function processMat(full, opts) {
       //  ・円が四角の内側にあっても、中心に同心の穴があり、ある程度の大きさなら、レコードのラベル → 円
       //  ・それ以外（ジャケット内の円形デザインなど）→ 四角
       const rp = found.pts.map(p => ({ x:p.x * scale, y:p.y * scale })), qa = polyArea(orderPts(rp)), ca = Math.PI * circUse.w * circUse.h / 4;
-      let useCircle = ca > qa * 1.1 || !pointInPoly(circUse.cx, circUse.cy, rp); // v19: 0.9→1.1（ジャケット全体を囲む偽の大きな円を、円と誤認しない）
+      let useCircle = !pointInPoly(circUse.cx, circUse.cy, rp) || ca > qa * 2; // v20: 円の中心が四角の中にあれば、四角の2倍超の円か、中心の穴があるときだけ円（ジャケット全体を囲む偽の円を除く）
       if (!useCircle && ca > qa * 0.12) { try { useCircle = circleHasHole(small, circUse); } catch (err) { console.error(err); } }
       if (useCircle) { kind = 'circle'; found = circUse; }
     }
