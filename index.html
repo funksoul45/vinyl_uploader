@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v20');
+log('バージョン v21');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -578,13 +578,13 @@ function findCircleHough(small) {
 function circleHasHole(small, f) {
   const mats = [], M = x => { mats.push(x); return x; };
   try {
-    const s = Math.min(1, 560 / Math.max(small.cols, small.rows)), w = M(new cv.Mat());
+    const s = Math.min(1, 360 / Math.max(small.cols, small.rows)), w = M(new cv.Mat());
     cv.resize(small, w, new cv.Size(0, 0), s, s, cv.INTER_AREA);
     const W = w.cols, H = w.rows, g = M(new cv.Mat()), e = M(new cv.Mat());
     cv.cvtColor(w, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 1.5); cv.Canny(g, e, 50, 140);
     const cx = f.cx * s, cy = f.cy * s, R = (f.w + f.h) / 4 * s, c = M(new cv.Mat());
     cv.HoughCircles(g, c, cv.HOUGH_GRADIENT, 1.2, Math.max(4, R / 8), 110, 24, Math.max(5, Math.round(R * 0.05)), Math.round(R * 0.5));
-    for (let i = 0; i < Math.min(10, c.cols); i++) {
+    for (let i = 0; i < Math.min(6, c.cols); i++) {
       const x = c.data32F[i*3], y = c.data32F[i*3+1], r = c.data32F[i*3+2];
       if (Math.hypot(x - cx, y - cy) > R * 0.15) continue; // 同心であること
       const el = ellipseFromEdges(e, x, y, r, W, H);
@@ -652,7 +652,7 @@ function findCircle(small, deep) {
 function estimateTextAngle(img, frac) {
   const mats = [], M = x => { mats.push(x); return x; };
   try {
-    const s = 480 / Math.max(img.cols, img.rows), small = M(new cv.Mat());
+    const s = 320 / Math.max(img.cols, img.rows), small = M(new cv.Mat());
     cv.resize(img, small, new cv.Size(0, 0), s, s, cv.INTER_AREA);
     const g = M(new cv.Mat()), e = M(new cv.Mat());
     cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(3, 3), 0); cv.Canny(g, e, 50, 150);
@@ -667,7 +667,7 @@ function estimateTextAngle(img, frac) {
       return sc;
     };
     const tab = []; let sum = 0;
-    for (let t = -90; t < 90; t += 2) { const v = proj(t); tab.push([t, v]); sum += v; }
+    for (let t = -90; t < 90; t += 3) { const v = proj(t); tab.push([t, v]); sum += v; }
     const mean = sum / tab.length, n = tab.length, peaks = [];
     for (let i = 0; i < n; i++) { const p = tab[(i + n - 1) % n][1], c = tab[i][1], q = tab[(i + 1) % n][1]; if (c >= p && c >= q) peaks.push(tab[i]); }
     peaks.sort((a, b) => b[1] - a[1]);
@@ -723,7 +723,9 @@ function processMat(full, opts) {
       }
       // 候補を1つの集合にまとめる：輪郭由来＋直線由来、それぞれ4辺を当て直し、背景色の帯を詰めたもの
       const pool = [];
+      const seen = [], tol = 0.004 * Math.max(mid.cols, mid.rows);
       const addCand = (rq) => {
+        const o = orderPts(rq); if (seen.some(q => q.every((p, i) => Math.hypot(p.x - o[i].x, p.y - o[i].y) < tol))) return; seen.push(o); // 角がほぼ同じ候補は1つだけ処理（高速化）
         const tq = trimBackgroundBands(mid, rq), P2 = orderPts(tq), len2 = (u, v) => Math.hypot(u.x - v.x, u.y - v.y);
         const w2 = (len2(P2[0], P2[1]) + len2(P2[3], P2[2])) / 2, h2 = (len2(P2[0], P2[3]) + len2(P2[1], P2[2])) / 2;
         pool.push({ area:polyArea(P2), aspect:w2 / Math.max(1, h2), pts:tq.map(p => ({ x:p.x / s2, y:p.y / s2 })) });
@@ -757,7 +759,13 @@ function processMat(full, opts) {
     if (want === 'circle' || want === 'auto') { try { circ = findCircleHough(small); } catch (err) { console.error(err); } } // 円（ハフ変換）：端で切れたラベルにも強い
     // 円を明示したときは、端で切れていても採用。自動のときは、ほぼ全体が写っていて縁がしっかり連なる円だけを採用（ジャケットの大きな弧を円と誤認しないため）
     const circUse = want === 'circle' ? circ : (circ && circ.valid >= 0.75 && circ.cover >= 0.7 ? circ : null);
+    let holeKnown = null; // 中心の穴の判定結果（使い回す）
+    if (want === 'auto' && circUse && Math.PI * circUse.w * circUse.h / 4 > 0.12 * small.cols * small.rows) { // ラベルらしい円（中心に穴）なら、四角探しを省く
+      try { holeKnown = circleHasHole(small, circUse); } catch (err) { console.error(err); }
+      if (holeKnown) { kind = 'circle'; found = circUse; }
+    }
     for (const deep of [false, true]) { // まず通常の方法、見つからなければ GrabCut も併用
+      if (kind) break;
       if (want === 'auto' || want === 'rect') { const r = tryRect(deep); if (r) { kind = 'rect'; found = r; } }
       if (want === 'circle' && circUse) { kind = 'circle'; found = circUse; }
       if (!kind && (want === 'auto' || want === 'circle')) { const c = circUse || findCircle(small, deep); if (c) { kind = 'circle'; found = c; } }
@@ -770,7 +778,7 @@ function processMat(full, opts) {
       //  ・それ以外（ジャケット内の円形デザインなど）→ 四角
       const rp = found.pts.map(p => ({ x:p.x * scale, y:p.y * scale })), qa = polyArea(orderPts(rp)), ca = Math.PI * circUse.w * circUse.h / 4;
       let useCircle = !pointInPoly(circUse.cx, circUse.cy, rp) || ca > qa * 2; // v20: 円の中心が四角の中にあれば、四角の2倍超の円か、中心の穴があるときだけ円（ジャケット全体を囲む偽の円を除く）
-      if (!useCircle && ca > qa * 0.12) { try { useCircle = circleHasHole(small, circUse); } catch (err) { console.error(err); } }
+      if (!useCircle && ca > qa * 0.12) { try { useCircle = holeKnown !== null ? holeKnown : circleHasHole(small, circUse); } catch (err) { console.error(err); } }
       if (useCircle) { kind = 'circle'; found = circUse; }
     }
     if (!kind) return { out:null, kind:'none',
