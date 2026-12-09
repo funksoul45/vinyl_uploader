@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v18');
+log('バージョン v19');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -197,6 +197,8 @@ $('btnScan').onclick = () => {
 
 /*@CORE-START*/
 /* ---------- 画像処理（OpenCV） ---------- */
+let __seed = 20240611;
+function rnd() { __seed = (__seed + 0x6D2B79F5) | 0; let t = Math.imul(__seed ^ (__seed >>> 15), 1 | __seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; } // 再現できるよう固定シードの乱数（RANSAC用）
 function orderPts(p) { // p: [{x,y}*4] -> 左上,右上,右下,左下
   const s = p.map(q => q.x + q.y), d = p.map(q => q.x - q.y);
   return [ p[s.indexOf(Math.min(...s))], p[d.indexOf(Math.max(...d))],
@@ -487,7 +489,7 @@ function refineQuad(gm, quad, near) {
     // RANSAC
     let bestIn = null;
     for (let it = 0; it < 200; it++) {
-      const p = pts[(Math.random() * pts.length) | 0], q = pts[(Math.random() * pts.length) | 0];
+      const p = pts[(rnd() * pts.length) | 0], q = pts[(rnd() * pts.length) | 0];
       const vx = q.x - p.x, vy = q.y - p.y, vl = Math.hypot(vx, vy);
       if (vl < len * 0.2) continue;
       const inl = pts.filter(r => Math.abs((r.x - p.x) * vy - (r.y - p.y) * vx) / vl < 2.2);
@@ -532,7 +534,7 @@ function ellipseFromEdges(e, cx, cy, r, W, H) {
   const fit = (list) => { const m = cv.matFromArray(list.length, 1, cv.CV_32FC2, list.flat()); try { return cv.fitEllipse(m); } finally { m.delete(); } };
   let best = null;
   for (let it = 0; it < 90; it++) {
-    const smp = []; for (let k = 0; k < 9; k++) smp.push(pts[(Math.random() * pts.length) | 0]);
+    const smp = []; for (let k = 0; k < 9; k++) smp.push(pts[(rnd() * pts.length) | 0]);
     let el; try { el = fit(smp); } catch (err) { continue; }
     if (!okEl(el)) continue;
     const inl = inliersOf(el); if (!best || inl.length > best.inl.length) best = { el, inl };
@@ -702,6 +704,7 @@ function borderColor(small) {
    opts.margin：ヤフオクモード用。ジャケットの外側に、この割合（長辺比）の均一な余白を実際の背景で付ける */
 
 function processMat(full, opts) {
+  __seed = (opts && opts.seed != null) ? opts.seed : 20240611;
   const mats = [], M = (x) => { mats.push(x); return x; };
   try {
     const scale = 800 / Math.max(full.cols, full.rows), s2 = Math.min(1, 1600 / Math.max(full.cols, full.rows));
@@ -766,7 +769,7 @@ function processMat(full, opts) {
       //  ・円が四角の内側にあっても、中心に同心の穴があり、ある程度の大きさなら、レコードのラベル → 円
       //  ・それ以外（ジャケット内の円形デザインなど）→ 四角
       const rp = found.pts.map(p => ({ x:p.x * scale, y:p.y * scale })), qa = polyArea(orderPts(rp)), ca = Math.PI * circUse.w * circUse.h / 4;
-      let useCircle = ca > qa * 0.9 || !pointInPoly(circUse.cx, circUse.cy, rp);
+      let useCircle = ca > qa * 1.1 || !pointInPoly(circUse.cx, circUse.cy, rp); // v19: 0.9→1.1（ジャケット全体を囲む偽の大きな円を、円と誤認しない）
       if (!useCircle && ca > qa * 0.12) { try { useCircle = circleHasHole(small, circUse); } catch (err) { console.error(err); } }
       if (useCircle) { kind = 'circle'; found = circUse; }
     }
