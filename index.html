@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v21');
+log('バージョン v22');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -574,6 +574,52 @@ function findCircleHough(small) {
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
+/* ラベルの外周を「黒いレコード盤との境目」から求め直す。ラベル内の印刷（縁の文字帯・中心穴）に楕円が引っ張られて小さくなる／中心穴を円と誤認する場合の補正。
+   盤面が暗いこと（黒盤）が前提。外側が暗くないとき、または結果が不自然なときは null を返し、元の円を使う */
+function refineLabelByDark(small, c) {
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const s = Math.min(1, 480 / Math.max(small.cols, small.rows)), w = M(new cv.Mat());
+    cv.resize(small, w, new cv.Size(0, 0), s, s, cv.INTER_AREA);
+    const W = w.cols, H = w.rows, rgb = M(new cv.Mat()), hsv = M(new cv.Mat());
+    cv.cvtColor(w, rgb, cv.COLOR_RGBA2RGB); cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+    const planes = new cv.MatVector(); cv.split(hsv, planes); const V = planes.get(2); mats.push(V); planes.delete();
+    const mask = M(new cv.Mat()); cv.threshold(V, mask, 70, 255, cv.THRESH_BINARY);
+    const kk = Math.max(3, Math.round(0.02 * Math.max(W, H))) | 1, ker = M(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kk, kk)));
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, ker); cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, ker);
+    const cons = M(new cv.MatVector()), hier = M(new cv.Mat());
+    cv.findContours(mask, cons, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+    const ox = c.cx * s, oy = c.cy * s, oa = Math.PI * c.w * s * c.h * s / 4;
+    let best = null, bestA = 0;
+    for (let i = 0; i < cons.size(); i++) {
+      const ct = cons.get(i), a = cv.contourArea(ct);
+      if (a > bestA && cv.pointPolygonTest(ct, new cv.Point(ox, oy), false) >= 0) { if (best) best.delete(); best = ct; bestA = a; } else ct.delete();
+    }
+    if (!best) return null; mats.push(best);
+    let pts = []; const d = best.data32S;
+    for (let i = 0; i < d.length; i += 2) { const x = d[i], y = d[i+1]; if (x > 3 && y > 3 && x < W - 4 && y < H - 4) pts.push([x, y]); } // 写真の端で切れた部分は使わない
+    if (pts.length < 60) return null;
+    const total = d.length / 2;
+    const fit = (list) => { const m = cv.matFromArray(list.length, 1, cv.CV_32FC2, list.flat()); try { return cv.fitEllipse(m); } finally { m.delete(); } };
+    const resid = (el, p) => { const a = el.size.width / 2, b = el.size.height / 2, th = el.angle * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th), dx = p[0] - el.center.x, dy = p[1] - el.center.y, u = dx * cs + dy * sn, v = -dx * sn + dy * cs; return Math.abs(Math.sqrt((u / a) ** 2 + (v / b) ** 2) - 1); };
+    let el = fit(pts);
+    for (let it = 0; it < 3; it++) { const keep = pts.filter(p => resid(el, p) < 0.04); if (keep.length < 40) return null; pts = keep; el = fit(pts); }
+    const inl = pts.filter(p => resid(el, p) < 0.04).length;
+    const a = el.size.width / 2, b = el.size.height / 2, na = Math.PI * a * b;
+    if (Math.min(a, b) / Math.max(a, b) < 0.7) return null;              // ほぼ円のはず
+    if (na < oa * 1.04 || na > oa * 9) return null;                      // 元の円より大きいときだけ（小さく／大きすぎる補正はしない）
+    if (Math.hypot(el.center.x - ox, el.center.y - oy) > 0.22 * Math.max(a, b)) return null; // 元の円（穴や文字帯）と同心であること
+    if (inl < 0.5 * total) return null;                                  // 輪郭が楕円によく乗っていること
+    let dark = 0, n = 0; const th = el.angle * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th);
+    for (let k = 0; k < 72; k++) { // 楕円のすぐ外側が暗い盤面か
+      const t = k / 72 * 2 * Math.PI, x = 1.07 * a * Math.cos(t), y = 1.07 * b * Math.sin(t), px = Math.round(el.center.x + x * cs - y * sn), py = Math.round(el.center.y + x * sn + y * cs);
+      if (px > 2 && py > 2 && px < W - 3 && py < H - 3) { n++; if (V.data[py * W + px] < 90) dark++; }
+    }
+    if (n < 30 || dark / n < 0.7) return null;
+    return { cx:el.center.x / s, cy:el.center.y / s, w:el.size.width / s, h:el.size.height / s, angle:el.angle, cover:Math.min(1, inl / total), valid:Math.min(1, n / 72) };
+  } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
 /* 円の中心付近に、同心の小さな円（レコードの中心穴）があるか。レコードのラベルかどうかの判断に使う */
 function circleHasHole(small, f) {
   const mats = [], M = x => { mats.push(x); return x; };
@@ -756,7 +802,8 @@ function processMat(full, opts) {
       return null;
     };
     let circ = null;
-    if (want === 'circle' || want === 'auto') { try { circ = findCircleHough(small); } catch (err) { console.error(err); } } // 円（ハフ変換）：端で切れたラベルにも強い
+    if (want === 'circle' || want === 'auto') { try { circ = findCircleHough(small); } catch (err) { console.error(err); } }
+    if (circ) { try { const rf = refineLabelByDark(small, circ); if (rf && (want === 'circle' || rf.cover >= 0.85 || circleHasHole(small, rf))) circ = rf; } catch (err) { console.error(err); } } // v22: ラベルの外周を盤面との境目から求め直す // 円（ハフ変換）：端で切れたラベルにも強い
     // 円を明示したときは、端で切れていても採用。自動のときは、ほぼ全体が写っていて縁がしっかり連なる円だけを採用（ジャケットの大きな弧を円と誤認しないため）
     const circUse = want === 'circle' ? circ : (circ && circ.valid >= 0.75 && circ.cover >= 0.7 ? circ : null);
     let holeKnown = null; // 中心の穴の判定結果（使い回す）
