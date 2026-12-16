@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v23');
+log('バージョン v24');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -621,7 +621,9 @@ function refineLabelByDark(small, c) {
 }
 
 /* 円の中心付近に、同心の小さな円（レコードの中心穴）があるか。レコードのラベルかどうかの判断に使う */
+let __lastHole = null, __lastHoleOf = null; // v24: 直前に見つけた中心穴の楕円（外周の歪みの検証に使う）
 function circleHasHole(small, f) {
+  __lastHole = null; __lastHoleOf = f;
   const mats = [], M = x => { mats.push(x); return x; };
   try {
     const s = Math.min(1, 360 / Math.max(small.cols, small.rows)), w = M(new cv.Mat());
@@ -642,7 +644,7 @@ function circleHasHole(small, f) {
         if (d < r * 0.85) { inE += v; inN++; } else if (d > r * 1.15 && dc < R * 0.93) { ringE += v; ringN++; }
       }
       const din = inE / Math.max(1, inN), dring = ringE / Math.max(1, ringN);
-      if (din <= 0.07 && din <= dring * 0.8) return true;
+      if (din <= 0.07 && din <= dring * 0.8) { __lastHole = { cx:el.cx / s, cy:el.cy / s, w:el.w / s, h:el.h / s, angle:el.angle, cover:el.cover }; return true; }
     }
     return false;
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
@@ -731,6 +733,10 @@ function estimateTextAngle(img, frac) {
     };
     const res = cand.map(t => ({ t, line:lineScore(t) })).sort((a, b) => b.line - a.line);
     let best = res[0];
+    if (best && best.line > 0) { // v24: 直交する向き（±90°）とほぼ同点なら、傾きの小さい方（写真は概ね正立）を採用。縦罫・縦書き帯・透明盤の溝で、縦横を取り違えるのを防ぐ
+      const alt = res.find(r => { let d = Math.abs(r.t - best.t); d = Math.min(d, 180 - d); return Math.abs(d - 90) < 4; });
+      if (alt && alt.line >= 0.8 * best.line && Math.abs(alt.t) < Math.abs(best.t)) best = alt;
+    }
     if (peaks.length) { // 横線の量（向き別）が飛び抜けて強い向きがあれば、行の形での絞り込みより優先する（文字行が短いラベル用）
       const top = peaks[0], sec = peaks.find(p => far([top[0]], p[0]));
       if (top[1] >= 1.5 * mean && (!sec || top[1] >= 1.25 * sec[1])) best = { t:top[0], line:1 };
@@ -739,6 +745,37 @@ function estimateTextAngle(img, frac) {
     let b2 = { t:best.t, v:proj(best.t) };
     for (let t = best.t - 3; t <= best.t + 3; t += 0.5) { const v = proj(t); if (v > b2.v) b2 = { t, v }; }
     return { angle:b2.t, strength:b2.v / mean };
+  } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
+/* v24: 回した後の画像に残る傾きを、長い直線（文字行の下線・色の境目・住所の行など）から測る。
+   円弧に沿った文字（アーティスト名など）に引きずられた向き推定を、直線で微調整するため。
+   戻り値：直線が水平になるために、さらに反時計回りに回す角度（度）。十分な直線がなければ null */
+function lineTiltResidual(img, frac) {
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const s = 640 / Math.max(img.cols, img.rows), small = M(new cv.Mat());
+    cv.resize(img, small, new cv.Size(0, 0), s, s, cv.INTER_AREA);
+    const g = M(new cv.Mat()), e = M(new cv.Mat());
+    cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(3, 3), 0); cv.Canny(g, e, 50, 150);
+    const W = small.cols, H = small.rows, R = Math.min(W, H) / 2 * (frac || 1), mask = M(cv.Mat.zeros(H, W, cv.CV_8UC1));
+    cv.circle(mask, new cv.Point(W / 2, H / 2), Math.round(R * 0.92), new cv.Scalar(255), -1); cv.circle(mask, new cv.Point(W / 2, H / 2), Math.round(R * 0.42), new cv.Scalar(0), -1);
+    cv.bitwise_and(e, mask, e);
+    const lines = M(new cv.Mat()); cv.HoughLinesP(e, lines, 1, Math.PI / 360, 40, Math.round(W * 0.12), 4);
+    const segs = [];
+    for (let i = 0; i < lines.rows; i++) {
+      const x1 = lines.data32S[i*4], y1 = lines.data32S[i*4+1], x2 = lines.data32S[i*4+2], y2 = lines.data32S[i*4+3];
+      let a = Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI; if (a > 90) a -= 180; if (a < -90) a += 180;
+      if (Math.abs(a) < 8) segs.push({ a, l:Math.hypot(x2 - x1, y2 - y1) });
+    }
+    if (segs.length < 2) return null;
+    segs.sort((u, v) => u.a - v.a);
+    const tot = segs.reduce((u, q) => u + q.l, 0); let acc = 0, med = 0;
+    for (const q of segs) { acc += q.l; if (acc >= tot / 2) { med = q.a; break; } }
+    const inl = segs.filter(q => Math.abs(q.a - med) <= 1.5), il = inl.reduce((u, q) => u + q.l, 0);
+    if (inl.length < 2 || il < 0.25 * W || il < 0.6 * tot) return null; // 直線の向きが揃っていないときは使わない
+    const m = inl.reduce((u, q) => u + q.a * q.l, 0) / il;
+    return Math.abs(m) <= 6 ? m : null;
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
@@ -879,6 +916,13 @@ function processMat(full, opts) {
     const cx = found.cx / scale, cy = found.cy / scale, mg = opts.margin || (opts.circleMask ? 0 : 0.03); // 既定は円の外側も元の写真のまま残す（少し余白つき）
     let a = found.w / scale / 2 * 1.02, b = found.h / scale / 2 * 1.02;
     let th = found.angle * Math.PI / 180;
+    { // v24: 外周の楕円の歪み（縦横比・向き）が、中心穴の形と食い違うときは、穴の形に合わせる（半透明盤などで外周の検出が縦線に引かれて歪むのを防ぐ）
+      let hole = null; try { if (__lastHoleOf === found || circleHasHole(small, found)) hole = __lastHole; } catch (err) { console.error(err); }
+      if (hole && hole.cover >= 0.75) {
+        const rO = Math.max(a, b) / Math.min(a, b), rH = Math.max(hole.w, hole.h) / Math.min(hole.w, hole.h);
+        if (rO > 1.06 && Math.abs(rO - rH) > 0.03) { const m = Math.sqrt(a * b), q = Math.sqrt(hole.w / hole.h); a = m * q; b = m / q; th = hole.angle * Math.PI / 180; }
+      }
+    }
     if (Math.max(a, b) / Math.min(a, b) < 1.06) { a = b = (a + b) / 2; th = 0; } // ほぼ真円なら楕円の向きは不定なので、回転させない（元の向きを保つ）
     const R = Math.round(Math.min(1600 / (1 + 2 * mg), Math.max(a, b))), Rm = Math.round(R * (1 + 2 * mg));
     const cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
@@ -891,8 +935,11 @@ function processMat(full, opts) {
     let rot = 0, A2 = A;
     if (opts.labelRot !== 'off') { // 文字（アーティスト名・タイトル）の行が水平になるよう、ラベルを回す
       const est = estimateTextAngle(warped, 1 / (1 + 2 * mg));
-      if (est.strength >= 1.15 || opts.labelRot === 'flip') {
-        rot = est.strength >= 1.15 ? est.angle : 0; if (opts.labelRot === 'flip') rot += 180;
+      let lt0 = null; try { lt0 = lineTiltResidual(warped, 1 / (1 + 2 * mg)); } catch (err) { console.error(err); } // v24: 円弧の文字に引きずられやすい向き推定より、長い直線のほうが信頼できる
+      if (est.strength >= 1.15 || opts.labelRot === 'flip' || lt0 !== null) {
+        rot = est.strength >= 1.15 ? est.angle : 0;
+        if (lt0 !== null && (est.strength < 1.15 || Math.abs(lt0 - rot) <= 8)) rot = lt0;
+        if (opts.labelRot === 'flip') rot += 180;
         if (Math.abs(rot) >= 0.5) { // 回転を変換行列に組み込み、元画像から一度で再サンプリング
           const Rm2 = M(cv.getRotationMatrix2D(new cv.Point(Rm, Rm), rot, 1)), a = A.data64F, r = Rm2.data64F;
           const comp = [r[0]*a[0] + r[1]*a[3], r[0]*a[1] + r[1]*a[4], r[0]*a[2] + r[1]*a[5] + r[2],
@@ -901,6 +948,19 @@ function processMat(full, opts) {
           cv.warpAffine(full, warped, A2, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, bcs);
         } else rot = 0;
       }
+    }
+    if (opts.labelRot !== 'off') { // v24: 残った傾きを、長い直線で微調整
+      try {
+        const rs = lineTiltResidual(warped, 1 / (1 + 2 * mg));
+        if (rs !== null && Math.abs(rs) >= 0.4) {
+          rot += rs;
+          const Rm2 = M(cv.getRotationMatrix2D(new cv.Point(Rm, Rm), rot, 1)), a0 = A.data64F, r = Rm2.data64F;
+          const comp = [r[0]*a0[0] + r[1]*a0[3], r[0]*a0[1] + r[1]*a0[4], r[0]*a0[2] + r[1]*a0[5] + r[2],
+                        r[3]*a0[0] + r[4]*a0[3], r[3]*a0[1] + r[4]*a0[4], r[3]*a0[2] + r[4]*a0[5] + r[5]];
+          A2 = M(cv.matFromArray(2, 3, cv.CV_64FC1, comp));
+          cv.warpAffine(full, warped, A2, new cv.Size(2 * Rm, 2 * Rm), cv.INTER_CUBIC, mg ? cv.BORDER_CONSTANT : cv.BORDER_REPLICATE, bcs);
+        }
+      } catch (err) { console.error(err); }
     }
     if (mg) return { out:warped.clone(), kind:'circle', reason:'', masked:false, rot }; // ヤフオクモード：円で抜かず、周囲の実際の背景を余白として残す
     const mask = M(cv.Mat.zeros(2 * R, 2 * R, cv.CV_8UC1));
