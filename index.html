@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v22');
+log('バージョン v23');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -729,7 +729,12 @@ function estimateTextAngle(img, frac) {
       for (let i = 0; i < cs.size(); i++) { const ct = cs.get(i), bb = cv.boundingRect(ct); if (bb.width / Math.max(1, bb.height) >= 4 && bb.height <= H * 0.1 && bb.width >= W * 0.08) tot += bb.width; ct.delete(); }
       return tot;
     };
-    const res = cand.map(t => ({ t, line:lineScore(t) })).sort((a, b) => b.line - a.line), best = res[0];
+    const res = cand.map(t => ({ t, line:lineScore(t) })).sort((a, b) => b.line - a.line);
+    let best = res[0];
+    if (peaks.length) { // 横線の量（向き別）が飛び抜けて強い向きがあれば、行の形での絞り込みより優先する（文字行が短いラベル用）
+      const top = peaks[0], sec = peaks.find(p => far([top[0]], p[0]));
+      if (top[1] >= 1.5 * mean && (!sec || top[1] >= 1.25 * sec[1])) best = { t:top[0], line:1 };
+    }
     if (!best || best.line <= 0) return { angle:0, strength:0 };
     let b2 = { t:best.t, v:proj(best.t) };
     for (let t = best.t - 3; t <= best.t + 3; t += 0.5) { const v = proj(t); if (v > b2.v) b2 = { t, v }; }
