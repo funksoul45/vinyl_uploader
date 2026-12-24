@@ -18,7 +18,7 @@
   #cvstat { font-size:12px; color:var(--dim); white-space:nowrap; }
   #cvstat.ok { color:var(--ok); } #cvstat.ng { color:var(--ng); }
   #stage { position:relative; flex:1; min-height:0; background:#000; }
-  video { width:100%; height:100%; object-fit:cover; }
+  video { position:absolute; left:0; top:0; width:100%; height:100%; object-fit:cover; }
   #hint { position:absolute; left:0; right:0; bottom:12px; text-align:center; font-size:14px;
     color:var(--acc); text-shadow:0 1px 3px #000; padding:0 12px; }
   #opts { display:flex; gap:6px; padding:8px 12px; overflow-x:auto; }
@@ -139,7 +139,7 @@ function loadCV(i = 0) {
   };
   document.head.appendChild(sc);
 }
-log('バージョン v26');
+log('バージョン v28');
 log('補正エンジンを読み込み中…（初回は少し時間がかかります）');
 loadCV();
 
@@ -152,12 +152,27 @@ async function startCamera() {
   } catch (e) { log('ライブ映像を開始できません。HTTPSで開き、カメラを許可してください', 'ng'); }
 }
 // 標準カメラから戻ったとき、止まっていたらライブ映像を再開する
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) return;
+/* v28: 別アプリから戻ったあと、ライブ映像の表示が「枠いっぱいに切り取り（cover）」から「全体を収める」に変わってしまうことがある（iPhoneのSafariの不具合）。
+   戻ったとき・画面が変わったときに、映像の大きさと表示方法を指定し直して、最初と同じ見え方に保つ。 */
+function fitVideo(why) {
+  const r = $('stage').getBoundingClientRect();
+  video.style.width = r.width + 'px'; video.style.height = r.height + 'px';
+  video.style.objectFit = 'contain'; void video.offsetWidth; video.style.objectFit = 'cover'; // 一度切り替えて、描画をやり直させる
+  layoutGuide();
+  if (why) { const q = video.getBoundingClientRect(); log(`映像表示を整えました（${why}） ${Math.round(q.width)}×${Math.round(q.height)} ${getComputedStyle(video).objectFit}`); }
+}
+function resumeVideo(why) {
   const s = video.srcObject;
-  if (!s || s.getVideoTracks().every(t => t.readyState === 'ended')) startCamera();
-  else video.play().catch(() => {});
-});
+  if (!s || s.getVideoTracks().every(t => t.readyState === 'ended')) { startCamera(); return; }
+  video.srcObject = null; video.srcObject = s; // 映像を付け直すと、表示方法が戻る
+  video.play().catch(() => {});
+  fitVideo(why);
+  setTimeout(() => fitVideo(), 300); setTimeout(() => fitVideo(), 1000); // 戻った直後は大きさが確定しないことがあるので、少し遅れて再確認
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) resumeVideo('復帰'); });
+window.addEventListener('pageshow', () => resumeVideo('表示'));
+window.addEventListener('orientationchange', () => setTimeout(() => fitVideo(), 300));
+video.addEventListener('resize', () => fitVideo());
 
 /* ---------- バーコード ---------- */
 const reader = new ZXing.MultiFormatReader();
@@ -748,6 +763,50 @@ function estimateTextAngle(img, frac) {
   } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
 }
 
+/* v27: ラベルの縁の実際の位置から、外周の楕円（中心・大きさ・縦横比・向き）を求め直す。
+   ハフ変換や色の塊で求めた楕円は、縦横比・向きが数％ずれやすい（真上に近い撮影でも、2〜5％の歪みが残る）。
+   楕円の中心から放射状に光線を出し、ラベルの縁（明るさの段差が最大の場所）を全周で拾って、外れ値を落としながら楕円を当て直す。
+   縁が全周で安定して拾えたときだけ採用（null なら元の楕円のまま）。座標は small（縮小画像）のもの。 */
+function refineLabelRays(full, scale, f) {
+  const mats = [], M = x => { mats.push(x); return x; };
+  try {
+    const s1 = 1000 / Math.max(full.cols, full.rows), k = s1 / scale;
+    const mid = M(new cv.Mat()); cv.resize(full, mid, new cv.Size(0, 0), s1, s1, cv.INTER_AREA);
+    const g = M(new cv.Mat()); cv.cvtColor(mid, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 0);
+    const W = g.cols, H = g.rows, D = g.data;
+    const at = (x, y) => { x = Math.min(W - 1.001, Math.max(0, x)); y = Math.min(H - 1.001, Math.max(0, y)); const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0, i = y0 * W + x0; return D[i] * (1 - fx) * (1 - fy) + D[i + 1] * fx * (1 - fy) + D[i + W] * (1 - fx) * fy + D[i + W + 1] * fx * fy; };
+    const cx = f.cx * k, cy = f.cy * k, A = f.w * k / 2, B = f.h * k / 2, th = f.angle * Math.PI / 180, R0 = (A + B) / 2;
+    const rad = phi => { const d = phi - th; return A * B / Math.sqrt((B * Math.cos(d)) ** 2 + (A * Math.sin(d)) ** 2); };
+    const N = 360, pts = [];
+    for (let t = 0; t < N; t++) {
+      const phi = 2 * Math.PI * t / N, R = rad(phi), cs = Math.cos(phi), sn = Math.sin(phi);
+      let best = -1, bs = 0;
+      for (let r = 0.93 * R; r <= 1.07 * R; r += 0.5) { const sc = Math.abs(at(cx + (r + 3) * cs, cy + (r + 3) * sn) - at(cx + (r - 3) * cs, cy + (r - 3) * sn)); if (sc > bs) { bs = sc; best = r; } }
+      if (best > 0 && bs > 10) pts.push({ x:cx + best * cs, y:cy + best * sn, t });
+    }
+    if (pts.length < 0.8 * N) return null;
+    let use = pts, cur = null;
+    for (let it = 0; it < 5; it++) { // 外れ値を落としながら当て直す
+      const m = M(cv.matFromArray(use.length, 1, cv.CV_32FC2, use.flatMap(p => [p.x, p.y])));
+      const e = cv.fitEllipse(m), a = e.size.width / 2, b = e.size.height / 2, t = e.angle * Math.PI / 180;
+      if (!(a > 0 && b > 0)) return null;
+      cur = e;
+      const res = pts.map(p => { const dx = p.x - e.center.x, dy = p.y - e.center.y, u = dx * Math.cos(t) + dy * Math.sin(t), v = -dx * Math.sin(t) + dy * Math.cos(t); return Math.abs(Math.sqrt((u / a) ** 2 + (v / b) ** 2) - 1) * (a + b) / 2; });
+      const sr = [...res].sort((x, y) => x - y), lim = Math.max(1.2, sr[Math.floor(sr.length * 0.6)] * 1.5);
+      const nu = pts.filter((p, i) => res[i] <= lim);
+      if (nu.length < 30) break;
+      use = nu;
+    }
+    if (use.length < 0.6 * N) return null;
+    const sec = new Array(12).fill(0); use.forEach(p => { sec[Math.floor(p.t / (N / 12))]++; });
+    if (sec.filter(c => c >= 0.4 * (N / 12)).length < 10) return null; // 全周のほぼ全体で縁が拾えたときだけ採用
+    const w = cur.size.width, h = cur.size.height, rr = (w + h) / 2;
+    if (Math.abs(rr / (A + B) - 1) > 0.06 || Math.hypot(cur.center.x - cx, cur.center.y - cy) > 0.05 * R0) return null; // 元の楕円から大きく離れたら信用しない
+    if (Math.max(w, h) / Math.min(w, h) > 1.25) return null;
+    return { cx:cur.center.x / k, cy:cur.center.y / k, w:w / k, h:h / k, angle:cur.angle, cover:1, valid:1, edge:true };
+  } finally { mats.forEach(m => { try { m.delete(); } catch (e) {} }); }
+}
+
 /* v26: 選ばれた円が、ラベルではなく中心穴そのものだったとき（ラベルに近づきすぎたとき）に、穴と同心の大きなラベルの円に置き換える。
    7インチ盤の穴の直径はラベルの約0.41倍。その大きさの円の縁（明るさの段差）が、ラベル内部の印刷より強く出ているときだけ採用する。 */
 function promoteHoleToLabel(small, f) {
@@ -788,7 +847,7 @@ function lineTiltResidual(img, frac, prior) {
       const s = side / Math.max(img.cols, img.rows), small = M(new cv.Mat());
       cv.resize(img, small, new cv.Size(0, 0), s, s, cv.INTER_AREA);
       const g = M(new cv.Mat()), e = M(new cv.Mat());
-      cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(3, 3), 0); cv.Canny(g, e, 50, 150);
+      cv.cvtColor(small, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 0); cv.Canny(g, e, 40, 120);
       const W = small.cols, H = small.rows, R = Math.min(W, H) / 2 * (frac || 1), mask = M(cv.Mat.zeros(H, W, cv.CV_8UC1));
       cv.circle(mask, new cv.Point(W / 2, H / 2), Math.round(R * 0.92), new cv.Scalar(255), -1); cv.circle(mask, new cv.Point(W / 2, H / 2), Math.round(R * 0.42), new cv.Scalar(0), -1);
       cv.bitwise_and(e, mask, e);
@@ -954,6 +1013,8 @@ function processMat(full, opts) {
     // 円：斜めから撮って楕円に見えていても、真円に戻して円形に切り抜く（外側は白）
     let viaFallback = found !== circUse;
     try { const pr = promoteHoleToLabel(small, found); if (pr) { found = pr; viaFallback = true; } } catch (err) { console.error(err); } // v26: 選ばれた円が穴だったら、ラベルの円に置き換える
+    let edgeOk = false;
+    try { const rr = refineLabelRays(full, scale, found); if (rr) { found = rr; edgeOk = true; } } catch (err) { console.error(err); } // v27: 縁の実測で外周を精密化
     let cx = found.cx / scale, cy = found.cy / scale; const mg = opts.margin || (opts.circleMask ? 0 : 0.03); // 既定は円の外側も元の写真のまま残す（少し余白つき）
     let a = found.w / scale / 2 * 1.02, b = found.h / scale / 2 * 1.02;
     let th = found.angle * Math.PI / 180, dbg = '';
@@ -962,9 +1023,9 @@ function processMat(full, opts) {
       if (hole && hole.cover >= 0.75) {
         const rO = Math.max(a, b) / Math.min(a, b), rH = Math.max(hole.w, hole.h) / Math.min(hole.w, hole.h);
         dbg = `外周${rO.toFixed(2)}/穴${rH.toFixed(2)} ずれ${(Math.hypot(hole.cx - found.cx, hole.cy - found.cy) / ((found.w + found.h) / 4)).toFixed(2)} 穴比${((hole.w + hole.h) / (found.w + found.h)).toFixed(2)}`;
-        if (!viaFallback && (hole.w + hole.h) / (found.w + found.h) > 0.43 && (hole.w + hole.h) / (found.w + found.h) < 0.5) { const m0 = Math.sqrt(a * b), mH = (hole.w + hole.h) / 2 / scale / 0.415 / 2 * 1.02; if (mH / m0 < 1.12) { a *= mH / m0; b *= mH / m0; dbg += '→外周を穴から拡大'; } } // 外周が小さめに検出されて、ラベルの縁が切れるのを防ぐ（穴の直径はラベルの約0.41倍）
-        if (viaFallback) { dbg += '→中心を穴に合わせ'; cx = hole.cx / scale; cy = hole.cy / scale; const m0 = Math.sqrt(a * b), mH = (hole.w + hole.h) / 2 / scale / 0.41 / 2 * 1.02; if (Math.abs(mH / m0 - 1) > 0.015 && Math.abs(mH / m0 - 1) < 0.08) { a *= mH / m0; b *= mH / m0; } } // 半径も、穴とラベルの直径比（7インチ盤で約0.41）から補う（色の塊では端が欠けやすい） // 外周が弱い方法（色の塊）で求まったときは、ラベルに同心の穴の中心を信頼する（縁の色がラベルの一部と違うと、片側が欠けるため）
-        { // v25: 外周と穴の楕円の「つぶれ方」（縦横比と向き）が一致するときだけ、楕円を円に戻す補正をかける。食い違うときは、どちらかが検出ミスなので、補正せず元の写真のままにする（間違った向きに引き伸ばすと、かえって歪む）
+        if (!edgeOk && !viaFallback && (hole.w + hole.h) / (found.w + found.h) > 0.43 && (hole.w + hole.h) / (found.w + found.h) < 0.5) { const m0 = Math.sqrt(a * b), mH = (hole.w + hole.h) / 2 / scale / 0.415 / 2 * 1.02; if (mH / m0 < 1.12) { a *= mH / m0; b *= mH / m0; dbg += '→外周を穴から拡大'; } } // 外周が小さめに検出されて、ラベルの縁が切れるのを防ぐ（穴の直径はラベルの約0.41倍）
+        if (viaFallback && !edgeOk) { dbg += '→中心を穴に合わせ'; cx = hole.cx / scale; cy = hole.cy / scale; const m0 = Math.sqrt(a * b), mH = (hole.w + hole.h) / 2 / scale / 0.41 / 2 * 1.02; if (Math.abs(mH / m0 - 1) > 0.015 && Math.abs(mH / m0 - 1) < 0.08) { a *= mH / m0; b *= mH / m0; } } // 半径も、穴とラベルの直径比（7インチ盤で約0.41）から補う（色の塊では端が欠けやすい） // 外周が弱い方法（色の塊）で求まったときは、ラベルに同心の穴の中心を信頼する（縁の色がラベルの一部と違うと、片側が欠けるため）
+        if (!edgeOk) { // v25: 外周と穴の楕円の「つぶれ方」（縦横比と向き）が一致するときだけ、楕円を円に戻す補正をかける。食い違うときは、どちらかが検出ミスなので、補正せず元の写真のままにする（間違った向きに引き伸ばすと、かえって歪む）
           const axO = found.w > found.h ? found.angle : found.angle + 90, axH = hole.w > hole.h ? hole.angle : hole.angle + 90; // 長軸の向き
           let dAng = Math.abs(((axO - axH) % 180 + 180) % 180); dAng = Math.min(dAng, 180 - dAng);
           if (rO >= 1.02 && rH >= 1.02 && dAng <= 25 && Math.abs(rO - rH) <= 0.04) { dbg += '→補正'; } // 一致：外周の楕円の形で補正
@@ -972,7 +1033,8 @@ function processMat(full, opts) {
         }
       }
     }
-    if (Math.max(a, b) / Math.min(a, b) < 1.06) { a = b = (a + b) / 2; th = 0; } // ほぼ真円なら楕円の向きは不定なので、回転させない（元の向きを保つ）
+    if (edgeOk) dbg += ` 縁${(Math.max(a, b) / Math.min(a, b)).toFixed(3)}`;
+    if (Math.max(a, b) / Math.min(a, b) < (edgeOk ? 1.015 : 1.06)) { a = b = (a + b) / 2; th = 0; } // ほぼ真円なら楕円の向きは不定なので、回転させない（元の向きを保つ）
     const R = Math.round(Math.min(1600 / (1 + 2 * mg), Math.max(a, b))), Rm = Math.round(R * (1 + 2 * mg));
     const cs = Math.cos(th), sn = Math.sin(th), sx = R / a, sy = R / b;
     // 楕円の長軸・短軸の方向にだけ伸縮して真円に戻す（全体の向きは変えない：元の写真の向きを保つ）
@@ -1001,6 +1063,7 @@ function processMat(full, opts) {
     if (opts.labelRot !== 'off') { // v25: 回した後の画像に残る傾きを、もう一度、長い直線で測って補正する（向き推定は撮影ごとにぶれるため、仕上がりを見て仕上げる）
       try {
         const rs = lineTiltResidual(warped, 1 / (1 + 2 * mg), 0);
+        dbg += ` 残${rs === null ? 'null' : rs.toFixed(2)}`;
         if (rs !== null && Math.abs(rs) >= 0.35 && Math.abs(rs) <= 2.5) {
           rot += rs; dbg += ` 仕上げ${rs.toFixed(1)}°`;
           const Rm2 = M(cv.getRotationMatrix2D(new cv.Point(Rm, Rm), rot, 1)), a0 = A.data64F, r = Rm2.data64F;
@@ -1228,8 +1291,8 @@ function render() {
   el.textContent = state.code || 'バーコード未設定'; el.classList.toggle('empty', !state.code);
   $('count').textContent = state.code ? `${state.seq}枚目まで` : '';
 }
-video.addEventListener('loadedmetadata', () => { log(`ライブ映像 ${video.videoWidth}×${video.videoHeight}`); layoutGuide(); });
-window.addEventListener('resize', layoutGuide);
+video.addEventListener('loadedmetadata', () => { log(`ライブ映像 ${video.videoWidth}×${video.videoHeight}`); fitVideo(); });
+window.addEventListener('resize', () => { fitVideo(); });
 startCamera();
 </script>
 </body>
